@@ -5,6 +5,8 @@ Version **1.0.0**, licensed under [MIT](LICENSE).
 Public source: https://github.com/rafaelvitoadrian/akunkeuangan-service-rust.
 Validation: [release checks](docs/RELEASE-VALIDATION.md).
 GitHub Actions tests this source; GitLab CI publishes the configured registry images.
+GitHub Actions can also deploy to Railway after all checks pass; see the
+[Railway CI/CD setup guide](docs/RAILWAY.md).
 
 A Rust financial HTTP API using PostgreSQL, intended to preserve an existing
 Java service's request and response formats so clients can migrate without

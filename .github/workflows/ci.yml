@@ -5,9 +5,15 @@ name: Rust and PostgreSQL
     branches: [main]
     tags: ['v*', '[0-9]*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# Serialize main builds/deploys so an older run cannot replace a newer release.
+concurrency:
+  group: rust-postgres-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -39,6 +45,7 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup override set 1.99.1
+      - uses: Swatinem/rust-cache@v2
       - name: Validate release version
         run: sh scripts/publish-postgres-image.sh --check
       - name: Unit and contract tests
@@ -49,3 +56,36 @@ jobs:
         run: docker build --build-arg VERSION=1.0.0 -t akunkeuangan-rs:ci .
       - name: Smoke test final image
         run: sh scripts/test-postgres-image.sh akunkeuangan-rs:ci
+
+  deploy:
+    name: Deploy to Railway
+    needs: test
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      vars.RAILWAY_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    env:
+      RAILWAY_SERVICE: ${{ vars.RAILWAY_SERVICE }}
+      RAILWAY_ENVIRONMENT: ${{ vars.RAILWAY_ENVIRONMENT || 'production' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Validate deployment configuration
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          test -n "$RAILWAY_TOKEN" || { echo 'Set the RAILWAY_TOKEN GitHub secret (Railway project token).'; exit 1; }
+          test -n "$RAILWAY_SERVICE" || { echo 'Set the RAILWAY_SERVICE GitHub variable.'; exit 1; }
+      - name: Install Railway CLI
+        run: npm install --global @railway/cli@5.81.1
+      - name: Deploy tested source
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: railway up --service "$RAILWAY_SERVICE" --environment "$RAILWAY_ENVIRONMENT" --ci
