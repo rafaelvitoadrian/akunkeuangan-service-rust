@@ -1,0 +1,11 @@
+# Only source and files needed by the Docker build are uploaded.
+.git/
+.github/
+target/
+.cargo/
+.cache/
+.runtime/
+.env
+.env.*
+*.log
+docs/
