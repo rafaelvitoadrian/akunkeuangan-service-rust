@@ -5,12 +5,10 @@ use tracing::Instrument;
 pub async fn log_request(req: Request, next: Next) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
     let span = tracing::info_span!("http", request_id = %request_id,
-        method = %req.method(), path = %req.uri().path());
+        method = %req.method(), path = req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()).unwrap_or("unmatched"));
     async move {
-        let content_type = req.headers().get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()).unwrap_or("(none)").to_owned();
         let started = std::time::Instant::now();
-        tracing::info!(%content_type, "request started");
+        tracing::info!( "request started");
         let mut response = next.run(req).await;
         let status = response.status().as_u16();
         let elapsed_ms = started.elapsed().as_millis() as u64;

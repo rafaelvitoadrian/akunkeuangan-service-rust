@@ -21,24 +21,41 @@ pub struct PostgresRepo {
 }
 
 impl PostgresRepo {
-    async fn check_password(&self, email: &str, password: &str, v2: bool) -> Result<bool> {
-        let rows = sqlx::query("SELECT pwd,password,salt FROM users WHERE email=$1
+    // Read the generation and hash together. A concurrent password change
+    // invalidates this login's generation even if verification finishes later.
+    async fn check_password(&self, email: &str, password: &str, v2: bool) -> Result<Option<String>> {
+        let rows = sqlx::query("SELECT pwd,password,salt,session_version::text,id FROM users WHERE email=$1
             AND ident_master IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 LIMIT 2")
             .bind(email).fetch_all(&self.pool).await?;
-        let [row] = rows.as_slice() else { return Ok(false); };
+        let [row] = rows.as_slice() else { return Ok(None); };
+        let version: String = row.try_get(3)?;
         let pwd = text(row,0)?;
         if let Some(encoded) = pwd.as_ref().filter(|v| v.starts_with("$argon2id$")) {
-            return super::password::verify(password, encoded.clone()).await;
+            return Ok(super::password::verify(password, encoded.clone()).await?.then_some(version));
         }
-        // Imported accounts retain legacy login until the password is changed.
-        if v2 {
-            Ok(match (pwd, text(row,2)?) {
+        let valid = if v2 {
+            match (pwd, text(row,2)?) {
                 (Some(hash),Some(salt)) => crate::auth::hash_password_sha256(&salt,password)==hash,
                 _ => false,
-            })
+            }
         } else {
-            Ok(text(row,1)?.is_some_and(|hash| crate::auth::authenticate_user_sha1(password,&hash)))
+            text(row,1)?.is_some_and(|hash| crate::auth::authenticate_user_sha1(password,&hash))
+        };
+        if !valid || password.is_empty() { return Ok(None); }
+        let id: i64 = row.try_get(4)?;
+        let encoded = super::password::encode(password).await?;
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query_scalar::<_,String>("UPDATE users SET pwd=$1,password=NULL,salt=NULL
+            WHERE id=$2 AND session_version::text=$3 AND ident_master IS NULL AND email=$4
+            RETURNING session_version::text")
+            .bind(&encoded).bind(id).bind(&version).bind(email).fetch_optional(&mut *tx).await?;
+        if updated.is_some() {
+            sqlx::query("UPDATE users SET pwd=$1,password=NULL,salt=NULL WHERE ident_master=$2
+                AND id=(SELECT ident_revision FROM users WHERE id=$2) AND revision_effective_from IS NOT NULL")
+                .bind(encoded).bind(id).execute(&mut *tx).await?;
         }
+        tx.commit().await?;
+        Ok(updated)
     }
 
     pub async fn from_env() -> Result<Self> {
@@ -134,7 +151,7 @@ impl PostgresRepo {
         // Also reject a missing/incompatible schema when migrations are disabled.
         // CREATE TABLE IF NOT EXISTS never repairs an incompatible existing table.
         for (table, cols) in [
-            ("USERS", format!("{USER_COLS},{LC_COLS}")),
+            ("USERS", format!("{USER_COLS},{LC_COLS},session_version")),
             ("AKUNKEUANGAN", format!("{AKUN_COLS},{LC_COLS}")),
             ("CATEGORY", format!("{CATEGORY_COLS},ID_AKUNTRANSAKSI,archived_at")),
             ("TRANSAKSIKEUANGAN", format!("{TK_COLS},CATEGORY_ID,archived_at")),
@@ -910,12 +927,16 @@ async fn save_transaksi(
 }
 
 impl Repository for PostgresRepo {
-    fn session_active<'a>(&'a self, email: &'a str) -> BoxFut<'a, bool> {
+    fn session_version<'a>(&'a self,email:&'a str) -> BoxFut<'a,Option<String>> {
         Box::pin(async move {
-            Ok(sqlx::query_scalar("SELECT count(*)=1 AND bool_and(ident_activationtype=1 AND ident_revisionstate=1) IS TRUE
-                FROM users WHERE email=$1 AND ident_master IS NULL")
-                .bind(email).fetch_one(&self.pool).await?)
+            let versions = sqlx::query_scalar("SELECT session_version::text FROM users WHERE email=$1
+                AND ident_master IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 LIMIT 2")
+                .bind(email).fetch_all(&self.pool).await?;
+            Ok(if versions.len()==1 { versions.into_iter().next() } else { None })
         })
+    }
+    fn login_session<'a>(&'a self,email:&'a str,password:&'a str,v2:bool) -> BoxFut<'a,Option<String>> {
+        Box::pin(self.check_password(email,password,v2))
     }
     fn finance_change<'a>(&'a self, email: &'a str, change: Change) -> BoxFut<'a, Value> {
         Box::pin(async move {
@@ -1013,10 +1034,10 @@ impl Repository for PostgresRepo {
         email: &'a str,
         password: &'a str,
     ) -> BoxFut<'a, bool> {
-        Box::pin(self.check_password(email, password, false))
+        Box::pin(async move { Ok(self.check_password(email,password,false).await?.is_some()) })
     }
     fn authenticate_user_v2<'a>(&'a self, email: &'a str, password: &'a str) -> BoxFut<'a, bool> {
-        Box::pin(self.check_password(email, password, true))
+        Box::pin(async move { Ok(self.check_password(email,password,true).await?.is_some()) })
     }
     fn fetch_all_users(&self) -> BoxFut<'_, Vec<Value>> {
         Box::pin(async move {

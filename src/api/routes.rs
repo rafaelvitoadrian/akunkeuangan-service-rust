@@ -46,32 +46,32 @@ pub async fn login(
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/login");
     };
 
-    // UserService.authenticateUser — SHA-1 hex di kolom `password`
+    // Both login versions use the same Argon2id store after migration.
     if !super::login_limit::allow(email) {
         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
     }
     let authenticated = match state
         .repo
-        .authenticate_user_by_email(email, password)
+        .login_session(email, password, false)
         .await {
             Ok(value)=>value,
-            Err(e) => {
-                tracing::error!(error = %e, "login database error");
+            Err(_) => {
+                tracing::error!("request operation failed");
                 return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/login");
             },
         };
 
-    if !authenticated {
+    let Some(version) = authenticated else {
         tracing::warn!("login rejected: invalid credentials");
         return errors::login_invalid_credentials();
-    }
+    };
 
     // Never include login query parameters in a signed, readable token.
     let issuer = base_uri(&headers);
     let audience = format!("{}{}", base_uri(&headers), original.0.path());
     let now = jiff::Timestamp::now().as_second();
 
-    match crate::auth::generate_token(email, &issuer, &audience, &state.security_key, now) {
+    match crate::auth::session_token(email, &issuer, &audience, &state.security_key, now, &version) {
         Ok(token) => {
             let mut resp = (StatusCode::OK, Json(json!({ "token": token }))).into_response();
             resp.headers_mut().insert(
@@ -82,8 +82,8 @@ pub async fn login(
             );
             resp
         }
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/user/login")
         },
     }
@@ -116,24 +116,24 @@ pub async fn loginv2(
     if !super::login_limit::allow(email) {
         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
     }
-    let authenticated = match state.repo.authenticate_user_v2(email, password).await {
+    let authenticated = match state.repo.login_session(email, password, true).await {
         Ok(value)=>value,
-        Err(e) => {
-            tracing::error!(error = %e, "loginv2 database error");
+        Err(_) => {
+            tracing::error!("request operation failed");
             return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/loginv2");
         },
     };
-    if !authenticated {
+    let Some(version) = authenticated else {
         tracing::warn!("login rejected: invalid credentials");
         // Berbeda dari /login: 400 + {"response": ...}
         return errors::loginv2_invalid_credentials();
-    }
+    };
 
     let issuer = base_uri(&headers);
     let audience = format!("{}{}", base_uri(&headers), original.0.path());
     let now = jiff::Timestamp::now().as_second();
 
-    match crate::auth::generate_token(email, &issuer, &audience, &state.security_key, now) {
+    match crate::auth::session_token(email, &issuer, &audience, &state.security_key, now, &version) {
         Ok(token) => {
             let mut resp = (StatusCode::OK, Json(json!({ "token": token }))).into_response();
             resp.headers_mut().insert(
@@ -142,8 +142,8 @@ pub async fn loginv2(
             );
             resp
         }
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/user/loginv2")
         },
     }
@@ -160,8 +160,8 @@ pub async fn user_get_all(State(state): State<S>,Extension(actor):Extension<Auth
     }
     match state.repo.fetch_all_user_models().await {
         Ok(models) => Json(json!(models)).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v2/user")
         },
     }
@@ -182,8 +182,8 @@ pub async fn user_get_by_id(State(state): State<S>, Extension(actor): Extension<
         Ok(Some(user)) if user["revisionState"]["deleted"] == true || !user["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
         Ok(Some(user)) => user_response(&state,user,original.0.path()).await,
         Ok(None) => errors::empty_body(StatusCode::OK),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("/api/v2/user/{}", id))
         },
     }
@@ -299,8 +299,8 @@ pub async fn akun_get_by_id(State(state): State<S>, Extension(actor): Extension<
         Ok(Some(akun)) if akun["idUser"] != owner || !akun["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
         Ok(Some(akun)) => (StatusCode::OK, Json(akun)).into_response(),
         Ok(None) => errors::empty_body(StatusCode::OK),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("/api/v1/akunkeuangan/{}", id))
         },
     }
@@ -370,8 +370,8 @@ pub async fn category_lists(
     let email = user.0;
     match state.repo.fetch_categories(id_akun, &email).await {
         Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "data": list, "IdAkun": id_akun }))).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/lists")
         },
     }
@@ -393,8 +393,8 @@ pub async fn category_detail(
     match state.repo.fetch_category_detail(id_akun, id_c, &email).await {
         Ok(Some(cat)) => (StatusCode::OK, Json(cat)).into_response(),
         Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/category/detail"),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/detail")
         },
     }
@@ -437,8 +437,8 @@ pub async fn tk_lists(
     let email = user.0;
     match state.repo.fetch_transaksi_list_json(id_akun, &email).await {
         Ok(bytes) => (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/lists")
         },
     }
@@ -460,8 +460,8 @@ pub async fn tk_detail(
     match state.repo.fetch_transaksi_detail(id_akun, id_tk, &email).await {
         Ok(Some(data)) => (StatusCode::OK, Json(serde_json::json!({ "data": data, "IdAkun": id_akun }))).into_response(),
         Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/transaksikeuangan/detail"),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/detail")
         },
     }
@@ -512,8 +512,8 @@ pub async fn integration_check(State(state): State<S>, Extension(actor): Extensi
             )
                 .into_response()
         }
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/integration")
         },
     }
@@ -549,8 +549,8 @@ pub async fn event_entries(
             )
                 .into_response()
         }
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
+        Err(_) => {
+            tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/event/evententries")
         },
     }

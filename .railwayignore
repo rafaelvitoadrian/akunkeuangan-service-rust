@@ -9,3 +9,5 @@ target/
 .env.*
 *.log
 docs/
+
+runtime-scan.json

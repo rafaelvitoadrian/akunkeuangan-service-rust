@@ -10,13 +10,19 @@ access tokens or database dumps in public issues or merge requests.
 
 The PostgreSQL service keeps the legacy user response keys `password`,
 `pwdHash` and `salt` with null values. New passwords use Argon2id for both login routes.
-Existing legacy credentials remain readable until a password change.
+On the first verified legacy login, PostgreSQL upgrades the master and
+its current effective revision to Argon2id in a single transaction.
+A stale concurrent login must retry. Dormant accounts require login
+or an administrator-assisted password reset to complete migration.
 Historical revisions may retain earlier hashes. Do not roll back to
 a binary without Argon2id support after setting new passwords. Use HTTPS and send login fields via a
 form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
 startup, so run one replica and sign in again after each deployment.
-Password changes alone do not immediately expire existing JWTs. Deactivated
-and deleted users lose access on their next authenticated request.
+Password, activation and identity changes rotate the PostgreSQL session
+generation at commit. All prior tokens fail on the next protected request.
+Already running requests may finish. HTTP JSON fields are unchanged.
+The JWT header carries a signed session identifier in `kid`. The server
+always verifies with its in-memory key.
 
 ## PostgreSQL API behavior
 
@@ -42,3 +48,27 @@ and deleted users lose access on their next authenticated request.
 
 Use PostgreSQL in production. Memory fixtures and Oracle are outside the
 scope of these PostgreSQL checks. Keep database backups and test restores.
+
+## OWASP Top 10 (2025) control review
+
+Scope covers the Rust PostgreSQL server, migrations, Dockerfile and GitHub
+Actions. Evidence comes from code review, automated tests and package
+advisories. Production data and live attack simulations are out of scope.
+See [OWASP](https://owasp.org/Top10/2025/en/).
+
+| Category | Evidence and operational follow-up |
+| --- | --- |
+| A01 Broken Access Control | Protected routes require a current session. Ownership, role checks and cross-user denials are tested in `tests/postgres_repository.rs`. Review actual admin grants separately. |
+| A02 Security Misconfiguration | Non-root runtime, explicit CORS origins and security headers. Restrict bootstrap variables to initial provisioning. Verify TLS and allowed origins on the live gateway. |
+| A03 Software Supply Chain Failures | Locked Cargo builds, RustSec and Trivy OS checks in CI. Review upstream releases and rerun CI after new advisories. |
+| A04 Cryptographic Failures | Argon2id migration and signed, expiring HS512 tokens. Review retention of historical revisions and backups. Verify TLS certificate policy for the database connection. |
+| A05 Injection | PostgreSQL values use SQLx binds. Dynamic SQL identifiers come from application code. Keep external values out of SQL templates. |
+| A06 Insecure Design | Transactional ownership checks and archive conflicts protect related records. Login budgets are per process. Set separate edge limits for client traffic. |
+| A07 Authentication Failures | Login versions share limits and password storage. Tests assert token rejection after a password change, including admin reset. Track accounts awaiting migration. |
+| A08 Software or Data Integrity Failures | Pinned CI actions and scanner checksums, SQLx migration checksum tests. Railway builds from source again, so CI does not attest the final deployed digest. |
+| A09 Security Logging and Alerting Failures | Request ID, route template, status, duration and denial logs. Keep raw credentials and query strings out of proxy logs. Operational alert delivery still needs verification. |
+| A10 Mishandling of Exceptional Conditions | Readiness fails closed on DB failure. Authorization errors deny access. Integration tests exercise rollback, invalid inputs and resource conflicts. |
+
+Run `sh scripts/scan-runtime.sh IMAGE` on Linux x86_64 after building the
+runtime. It records OS results in an ignored JSON file and blocks fixed
+HIGH/CRITICAL findings. Review remaining findings even when CI passes.

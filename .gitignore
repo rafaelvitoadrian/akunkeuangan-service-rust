@@ -8,3 +8,5 @@ __pycache__/
 !/.env.postgres.example
 
 !/.env.opensource.example
+
+runtime-scan.json

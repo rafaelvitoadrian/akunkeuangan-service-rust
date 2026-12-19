@@ -38,14 +38,14 @@ jobs:
       APP_UTC_OFFSET_MINUTES: '420'
       CI_COMMIT_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Set Rust toolchain
         run: |
           rustup toolchain install 1.99.1 --profile minimal
           rustup override set 1.99.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check RustSec advisories for the production build
         run: |
           tool="cargo-deny-0.22.3-x86_64-unknown-linux-musl"
@@ -54,7 +54,7 @@ jobs:
             "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$tool.tar.gz" -o "$archive"
           echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $archive" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP" "$tool/cargo-deny"
-          PATH="$RUNNER_TEMP/$tool:$PATH" cargo deny --locked --target x86_64-unknown-linux-gnu check advisories
+          PATH="$RUNNER_TEMP/$tool:$PATH" cargo deny --locked --target x86_64-unknown-linux-musl check advisories
       - name: Validate release version
         run: sh scripts/publish-postgres-image.sh --check
       - name: Unit and contract tests
@@ -63,6 +63,8 @@ jobs:
         run: cargo test --locked --no-default-features --features postgres --test postgres_repository -- --ignored
       - name: Build runtime image
         run: docker build --build-arg VERSION=1.0.0 -t akunkeuangan-rs:ci .
+      - name: Check final image OS advisories
+        run: sh scripts/scan-runtime.sh akunkeuangan-rs:ci
       - name: Smoke test final image
         run: sh scripts/test-postgres-image.sh akunkeuangan-rs:ci
 
@@ -80,10 +82,10 @@ jobs:
       RAILWAY_SERVICE: ${{ vars.RAILWAY_SERVICE }}
       RAILWAY_ENVIRONMENT: ${{ vars.RAILWAY_ENVIRONMENT || 'production' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
       - name: Validate deployment configuration

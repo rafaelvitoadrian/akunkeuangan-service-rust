@@ -116,7 +116,7 @@ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_
             .fetch_one(&pool)
             .await
             .unwrap(),
-        3
+        4
     );
     sqlx::query("UPDATE _sqlx_migrations SET checksum=decode('00','hex')")
         .execute(&pool)
@@ -221,7 +221,7 @@ async fn large_transaction_list_preserves_complete_legacy_response() {
     let app = router(Arc::new(AppState {repo:repo.clone(),security_key:auth::SecurityKey::Test}));
     let http_start = std::time::Instant::now();
     let compressed = app.clone().oneshot(Request::builder().uri(format!("/api/v1/transaksikeuangan/lists?idAkun={account_id}"))
-        .header(header::AUTHORIZATION, format!("Bearer {}", signed("list@example.test")))
+        .header(header::AUTHORIZATION, format!("Bearer {}", signed(&repo,"list@example.test").await))
         .header(header::ACCEPT_ENCODING,"gzip").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(compressed.status(), StatusCode::OK);
     assert_eq!(compressed.headers()[header::CONTENT_ENCODING], "gzip");
@@ -243,13 +243,13 @@ async fn large_transaction_list_preserves_complete_legacy_response() {
     let encoded = repo.fetch_transaksi_list_json(account_id, "list@example.test").await.unwrap();
     assert_eq!(encoded, serde_json::to_vec(&json!({"data":legacy,"IdAkun":account_id})).unwrap());
     let response = app.clone().oneshot(Request::builder().uri(format!("/api/v1/transaksikeuangan/lists?idAkun={account_id}"))
-        .header(header::AUTHORIZATION, format!("Bearer {}", signed("list@example.test"))).body(Body::empty()).unwrap()).await.unwrap();
+        .header(header::AUTHORIZATION, format!("Bearer {}", signed(&repo,"list@example.test").await)).body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
     assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
     assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), encoded.as_slice());
     let response = app.oneshot(Request::builder().uri(format!("/api/v1/transaksikeuangan/lists?idAkun={account_id}"))
-        .header(header::AUTHORIZATION, format!("Bearer {}", signed("list@example.test")))
+        .header(header::AUTHORIZATION, format!("Bearer {}", signed(&repo,"list@example.test").await))
         .header(header::ACCEPT_ENCODING,"gzip;q=0").body(Body::empty()).unwrap()).await.unwrap();
     assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
     assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), encoded.as_slice());
@@ -516,13 +516,14 @@ async fn send(
     (status, serde_json::from_slice(&data).unwrap_or(Value::Null))
 }
 
-fn signed(email: &str) -> String {
-    auth::generate_token(
+async fn signed(repo:&PostgresRepo,email: &str) -> String {
+    auth::session_token(
         email,
         "http://localhost",
         "http://localhost/api/v1/user/loginv2",
         &auth::SecurityKey::Test,
         jiff::Timestamp::now().as_second(),
+        &repo.session_version(email).await.unwrap().unwrap(),
     )
     .unwrap()
 }
@@ -539,7 +540,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         repo: repo.clone(),
         security_key: auth::SecurityKey::Test,
     }));
-    let admin = signed("admin@example.test");
+    let admin = signed(&repo,"admin@example.test").await;
     let form = "application/x-www-form-urlencoded";
     let jm = "application/json";
     let base = "/api/v2/user";
@@ -653,7 +654,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         user["lifecycleEntity"]["lastUpdateUser"]["email"],
         "admin@example.test"
     );
-    let viewer = signed("viewer@example.test");
+    let viewer = signed(&repo,"viewer@example.test").await;
     let (status, users) = send(&app, "GET", base, Some(&viewer), "", jm).await;
     assert_eq!(status, StatusCode::OK, "{users}");
     assert!(users
@@ -809,6 +810,8 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         deactivated["deactivationDate"],
         akunkeuangan_service::util::app_now().date().to_string()
     );
+    assert_eq!(send(&app,"GET",base,Some(&viewer),"",jm).await.0, StatusCode::UNAUTHORIZED);
+    let viewer = signed(&repo,"viewer@example.test").await;
     assert_eq!(send(&app,"GET",base,Some(&viewer),"",jm).await.0, StatusCode::NOT_ACCEPTABLE);
     let (_, disposable) = send(&app,"POST",&format!("{base}/create-user-role"),Some(&admin),
         "shortname=TEMPORARY&name=Temporary&activationStatus=Active",form).await;
@@ -1004,7 +1007,7 @@ async fn individual_permission_profiles_are_owned_cloned_and_rolled_back_atomica
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn security_upgrade_preserves_imported_credentials_and_requires_explicit_admin_grant() {
+async fn security_upgrade_migrates_imported_credentials_and_requires_explicit_admin_grant() {
     let db = TestDb::new().await;
     let pool = db.pool().await;
     let mut old = sqlx::migrate!("./migrations/postgres");
@@ -1016,6 +1019,9 @@ async fn security_upgrade_preserves_imported_credentials_and_requires_explicit_a
     sqlx::query("INSERT INTO users(id,name,email,username,password,pwd,salt,ident_activationtype,ident_revisionstate) VALUES(42,'Imported','imported@example.test','imported',$1,$2,$3,1,1)")
         .bind(&sha1).bind(&sha256).bind(&salt).execute(&pool).await.unwrap();
     let repo = db.repo().await;
+    let before=repo.session_version("imported@example.test").await.unwrap();
+    assert!(!repo.authenticate_user_v2("imported@example.test","wrong").await.unwrap());
+    assert_eq!(before,repo.session_version("imported@example.test").await.unwrap());
     assert!(repo
         .authenticate_user_by_email("imported@example.test", "imported-password")
         .await
@@ -1041,12 +1047,13 @@ async fn security_upgrade_preserves_imported_credentials_and_requires_explicit_a
     repo.require_function("imported@example.test", "UserAccount", 4)
         .await
         .unwrap();
-    let (password, pwd, actual_salt): (String, String, String) =
+    let (password, pwd, actual_salt): (Option<String>, String, Option<String>) =
         sqlx::query_as("SELECT password,pwd,salt FROM users WHERE id=42")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!((password, pwd, actual_salt), (sha1, sha256, salt));
+    assert!(password.is_none() && actual_salt.is_none());
+    assert!(pwd.starts_with("$argon2id$"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM permissionprofile WHERE user_id=42")
             .fetch_one(&pool)
@@ -1274,8 +1281,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json() 
         repo: repo.clone(),
         security_key: auth::SecurityKey::Test,
     }));
-    let admin = signed("admin@example.test");
-    let member = signed("member@example.test");
+    let admin = signed(&repo,"admin@example.test").await;
     let jm = "application/json";
     let user = json!({"email":"member@example.test","name":"Member","username":"member",
         "password":"initial","lifecycleEntity":{"identActivationType":1}});
@@ -1302,6 +1308,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json() 
         .0,
         StatusCode::CONFLICT
     );
+    let member = signed(&repo,"member@example.test").await;
     let uid = created["ident"].as_i64().unwrap();
     for field in ["password", "salt", "pwdHash"] {
         assert_eq!(created.get(field), Some(&Value::Null));
@@ -1363,6 +1370,11 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json() 
         assert_eq!(pwd.get(field), Some(&Value::Null));
     }
     let account = "/api/v1/akunkeuangan";
+    assert_eq!(send(&app,"GET",account,Some(&member),"",jm).await.0,StatusCode::UNAUTHORIZED);
+    let (status,login)=send(&app,"POST","/api/v1/user/loginv2",None,
+        "email=member%40example.test&password=changed","application/x-www-form-urlencoded").await;
+    assert_eq!(status,StatusCode::OK);
+    let member=login["token"].as_str().unwrap().to_owned();
     let cat = "/api/v1/category";
     let tk = "/api/v1/transaksikeuangan";
     let (status, a) = send(

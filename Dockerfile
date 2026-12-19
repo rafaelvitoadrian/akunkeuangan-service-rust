@@ -1,10 +1,8 @@
 # syntax=docker/dockerfile:1.7
 ARG RUST_VERSION=1.99.1
-FROM rust:${RUST_VERSION}-slim-bookworm AS build
+FROM rust:${RUST_VERSION}-alpine AS build
 WORKDIR /build
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache build-base ca-certificates
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols \
     CARGO_PROFILE_RELEASE_LTO=thin \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
@@ -17,7 +15,7 @@ COPY tests ./tests
 COPY golden ./golden
 RUN cargo build --locked --release --no-default-features --features postgres
 
-FROM debian:bookworm-slim AS runtime
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
 ARG VERSION=1.0.0
 ARG VCS_REF=unknown
 ARG SOURCE=https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
@@ -26,9 +24,7 @@ LABEL org.opencontainers.image.title="akunkeuangan-service-rust" \
     org.opencontainers.image.revision="$VCS_REF" \
     org.opencontainers.image.source="$SOURCE" \
     org.opencontainers.image.licenses="MIT"
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates curl
 ENV REPO_BACKEND=postgres \
     DATABASE_URL= \
     POSTGRES_AUTO_MIGRATE=true \
@@ -42,7 +38,7 @@ ENV REPO_BACKEND=postgres \
 COPY --from=build /build/target/release/akunkeuangan_service /usr/local/bin/akunkeuangan_service
 COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/akunkeuangan-service-rust/
 WORKDIR /app
-RUN install -d -m 0700 -o 65532 -g 65532 /app/uploads
+RUN mkdir /app/uploads && chown 65532:65532 /app/uploads && chmod 0700 /app/uploads
 ENV FILETRANSFER_TARGET_DIRECTORY=/app/uploads
 USER 65532:65532
 EXPOSE 9091

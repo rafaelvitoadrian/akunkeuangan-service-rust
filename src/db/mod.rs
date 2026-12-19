@@ -39,8 +39,15 @@ type RepoFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output=anyhow
 ///
 /// Menggunakan Box<dyn Future> agar dyn-compatible (dipakai sebagai Arc<dyn Repository>).
 pub trait Repository: Send + Sync {
-    fn session_active<'a>(&'a self, _email: &'a str) -> RepoFuture<'a, bool> {
-        Box::pin(async { Ok(true) })
+    fn session_version<'a>(&'a self, _email: &'a str) -> RepoFuture<'a, Option<String>> {
+        Box::pin(async { Ok(Some(String::new())) })
+    }
+    fn login_session<'a>(&'a self,email:&'a str,password:&'a str,v2:bool) -> RepoFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let authenticated = if v2 { self.authenticate_user_v2(email,password).await? }
+                else { self.authenticate_user_by_email(email,password).await? };
+            if authenticated { self.session_version(email).await } else { Ok(None) }
+        })
     }
     fn finance_change<'a>(&'a self, _email: &'a str, change: finance::Change) -> RepoFuture<'a, Value> {
         use finance::Change::*;

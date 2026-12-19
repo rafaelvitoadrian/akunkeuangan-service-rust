@@ -65,6 +65,11 @@ pub fn generate_token(
     key: &SecurityKey,
     now_secs: i64,
 ) -> Result<String, jsonwebtoken::errors::Error> {
+    session_token(email,issuer_base_uri,audience_request_uri,key,now_secs,"")
+}
+
+pub fn session_token(email:&str, issuer_base_uri:&str, audience_request_uri:&str,
+    key:&SecurityKey, now_secs:i64, version:&str) -> Result<String, jsonwebtoken::errors::Error> {
     let claims = LegacyClaims {
         sub: email.to_string(),
         iat: now_secs,
@@ -73,16 +78,20 @@ pub fn generate_token(
         exp: now_secs + 120 * 60,
     };
     let encoding = jsonwebtoken::EncodingKey::from_secret(&key.bytes());
-    // jjwt 0.9.0 menulis header HANYA {"alg":"HS512"} — tanpa "typ":"JWT".
-    // (Dibuktikan dari token sistem lama: eyJhbGciOiJIUzUxMiJ9 = {"alg":"HS512"})
+    // Signed metadata only. Never use kid to select a key, URL or path.
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS512);
     header.typ = None;
+    if !version.is_empty() { header.kid = Some(version.to_owned()); }
     jsonwebtoken::encode(&header, &claims, &encoding)
 }
 
 /// JwtAuthenticationFilter — validasi token; hanya claim `sub` yang dipakai.
 /// Invalid/expired → None (di filter lama: response 401 dan stop chain).
 pub fn validate_token(token: &str, key: &SecurityKey) -> Option<String> {
+    validate_session(token,key).map(|(email,_)| email)
+}
+
+pub fn validate_session(token:&str,key:&SecurityKey)->Option<(String,String)> {
     let decoding = jsonwebtoken::DecodingKey::from_secret(&key.bytes());
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS512);
     // Filter lama hanya mem-parse dan mengambil `sub`; aud/iss tidak divalidasi.
@@ -92,7 +101,7 @@ pub fn validate_token(token: &str, key: &SecurityKey) -> Option<String> {
     validation.leeway = 0;
     validation.validate_nbf = true;
     let claims = jsonwebtoken::decode::<serde_json::Value>(token, &decoding, &validation).ok()?;
-    claims.claims.get("sub")?.as_str().map(str::to_string)
+    Some((claims.claims.get("sub")?.as_str()?.to_owned(), claims.header.kid.unwrap_or_default()))
 }
 
 // ---------------------------------------------------------------------------

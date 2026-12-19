@@ -10,3 +10,5 @@ target
 __pycache__
 graphify-out
 docs/*.json
+
+runtime-scan.json

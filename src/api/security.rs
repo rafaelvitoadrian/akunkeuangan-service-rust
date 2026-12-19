@@ -39,7 +39,7 @@ pub fn failure(error: anyhow::Error, path: &str) -> Response {
             return errors::whitelabel_error(StatusCode::CONFLICT, path);
         }
     }
-    tracing::error!(error=%error, path, "security operation failed");
+    tracing::error!("security operation failed");
     errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, path)
 }
 async fn read(state: Arc<AppState>, actor: AuthUser, query: SecurityQuery, path: &str) -> Response {
