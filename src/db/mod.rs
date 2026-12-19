@@ -9,6 +9,7 @@
 pub mod audit_gson;
 pub mod json_shape;
 pub mod memory;
+pub mod finance;
 #[cfg(feature = "postgres")]
 pub mod postgres_impl;
 #[cfg(feature = "postgres")]
@@ -29,11 +30,31 @@ use serde_json::Value;
 #[error("{0}")]
 pub struct ValidationError(pub String);
 
+type RepoFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<T>>+Send+'a>>;
+
 /// Repository — kontrak akses data yang dipakai routes.
 /// Implementasi harus mempertahankan perilaku persister Java.
 ///
 /// Menggunakan Box<dyn Future> agar dyn-compatible (dipakai sebagai Arc<dyn Repository>).
 pub trait Repository: Send + Sync {
+    fn session_active<'a>(&'a self, _email: &'a str) -> RepoFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+    fn finance_change<'a>(&'a self, _email: &'a str, change: finance::Change) -> RepoFuture<'a, Value> {
+        use finance::Change::*;
+        Box::pin(async move {
+            match change {
+                Category(req, true) => self.create_category(req).await,
+                Category(req, false) => self.update_category(req).await,
+                Transaction(req, true) => self.create_transaksi(req).await,
+                Transaction(req, false) => self.update_transaksi(req).await,
+                _ => anyhow::bail!("archiving requires PostgreSQL"),
+            }
+        })
+    }
+    fn remove_user<'a>(&'a self, _email: &'a str, id: i64) -> RepoFuture<'a, bool> {
+        self.delete_user(id)
+    }
     fn fetch_all_user_models(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<Vec<Value>>>+Send+'_>> {
         Box::pin(async move {
             let mut result = Vec::new();

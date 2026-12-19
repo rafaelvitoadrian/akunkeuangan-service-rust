@@ -12,14 +12,14 @@ pub(super) async fn require_function(
     function: &str,
     minimum: i64,
 ) -> Result<()> {
-    // ExecutingUser.hasAccess merges all assigned roles. Java currently does
-    // not filter role activation or profile deactivation in this calculation.
     let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u \
         JOIN useraccountpermissionprofile up ON up.user_id=u.id \
         JOIN permissionprofile_userrole pr ON pr.profile_id=up.profile_id \
+        JOIN permissionprofile pp ON pp.id=up.profile_id AND (pp.deactivation_date IS NULL OR pp.deactivation_date>(now() AT TIME ZONE 'Asia/Jakarta')::date)
+        JOIN userrole r ON r.id=pr.role_id AND r.activation_status='Active'
         JOIN userrolefunction rf ON rf.role_id=pr.role_id \
         JOIN security_function f ON f.id=rf.function_id \
-        WHERE u.email=$1 AND u.ident_master IS NULL AND f.function_name=$2 AND rf.accesslevel_id >= $3)")
+        WHERE u.email=$1 AND u.ident_master IS NULL AND u.ident_activationtype=1 AND u.ident_revisionstate=1 AND f.function_name=$2 AND rf.accesslevel_id >= $3)")
         .bind(email).bind(function).bind(minimum).fetch_one(&mut *conn).await?;
     if !allowed {
         return Err(AccessDenied(function.into()).into());
@@ -47,11 +47,8 @@ async fn save_role(
     // cannot be updated/deleted even when the client sends internal=false.
     let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM userrole WHERE NOT internal AND upper(shortname)=upper($1) AND id<>$2)")
         .bind(&req.shortname).bind(id).fetch_one(&mut *conn).await?;
-    ensure!(
-        !duplicate,
-        "User Role short name {} is not unique.",
-        req.shortname.as_deref().unwrap_or("")
-    );
+    if duplicate { return Err(super::finance::Rejected::Conflict.into()); }
+    if req.internal { return Err(super::finance::Rejected::Invalid.into()); }
     if !create {
         assert_mutable(conn, id, req.shortname.as_deref()).await?;
     }
@@ -86,17 +83,13 @@ async fn save_role(
         .await?;
     role(conn, id).await
 }
-async fn assert_mutable(conn: &mut PgConnection, id: i64, name: Option<&str>) -> Result<()> {
+async fn assert_mutable(conn: &mut PgConnection, id: i64, _name: Option<&str>) -> Result<()> {
     let internal: bool = sqlx::query_scalar("SELECT internal FROM userrole WHERE id=$1 FOR UPDATE")
         .bind(id)
         .fetch_optional(conn)
         .await?
-        .context("User role tidak ditemukan")?;
-    ensure!(
-        !internal,
-        "User Role '{}' cannot be modified/deleted since it is internal.",
-        name.unwrap_or("")
-    );
+        .ok_or(super::finance::Rejected::Missing)?;
+    if internal { return Err(super::finance::Rejected::Conflict.into()); }
     Ok(())
 }
 async fn save_profile(conn: &mut PgConnection, req: ProfileRequest, create: bool) -> Result<i64> {
@@ -294,6 +287,7 @@ impl PostgresRepo {
         email: &str,
     ) -> Result<Value> {
         let mut tx = self.pool.begin().await?;
+        require_function(&mut tx, email, "UserAccount", 4).await?;
         let actor = sqlx::query_scalar::<_, i64>(
             "SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1",
         )
@@ -305,6 +299,10 @@ impl PostgresRepo {
             SecurityWrite::UpdateRole(req) => save_role(&mut tx, req, Some(actor), false).await?,
             SecurityWrite::DeleteRole(req) => {
                 assert_mutable(&mut tx, req.ident_user_role, req.shortname.as_deref()).await?;
+                if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM permissionprofile_userrole WHERE role_id=$1)")
+                    .bind(req.ident_user_role).fetch_one(&mut *tx).await? {
+                    return Err(super::finance::Rejected::Conflict.into());
+                }
                 sqlx::query("DELETE FROM userrole WHERE id=$1")
                     .bind(req.ident_user_role)
                     .execute(&mut *tx)
@@ -312,16 +310,17 @@ impl PostgresRepo {
                 Value::Null
             }
             command => {
-                let (mut req, create, deactivate) = match command {
+                let (req, create, deactivate) = match command {
                     SecurityWrite::CreateProfile(r) => (r, true, false),
                     SecurityWrite::UpdateProfile(r) => (r, false, false),
                     SecurityWrite::DeactivateProfile(r) => (r, false, true),
                     _ => unreachable!(),
                 };
-                if deactivate {
-                    req.deactivation_date = Some(crate::util::app_now().date());
-                }
-                let id = save_profile(&mut tx, req, create).await?;
+                let id = if deactivate {
+                    sqlx::query_scalar("UPDATE permissionprofile SET deactivation_date=$2::text::date WHERE id=$1 RETURNING id")
+                        .bind(req.ident_permission_profile).bind(crate::util::app_now().date().to_string())
+                        .fetch_one(&mut *tx).await?
+                } else { save_profile(&mut tx, req, create).await? };
                 profile(&mut tx, id).await?
             }
         };

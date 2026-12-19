@@ -3,6 +3,7 @@
 
 use crate::api::errors;
 use crate::models::*;
+use crate::db::finance::Change;
 use crate::AppState;
 use crate::api::auth_middleware::AuthUser;
 use axum::extract::{Extension, Path, Query, State};
@@ -62,11 +63,9 @@ pub async fn login(
         return errors::login_invalid_credentials();
     }
 
-    // issuer = base URI, audience = FULL request URI termasuk query string
-    // (ServletUriComponentsBuilder.fromCurrentRequest())
+    // Never include login query parameters in a signed, readable token.
     let issuer = base_uri(&headers);
-    // ServletUriComponentsBuilder.fromCurrentRequest() → path + query string
-    let audience = format!("{}{}", base_uri(&headers), original.0.path_and_query().map(|p| p.as_str()).unwrap_or("/api/v1/user/login"));
+    let audience = format!("{}{}", base_uri(&headers), original.0.path());
     let now = chrono::Utc::now().timestamp();
 
     match crate::auth::generate_token(email, &issuer, &audience, &state.security_key, now) {
@@ -125,7 +124,7 @@ pub async fn loginv2(
     }
 
     let issuer = base_uri(&headers);
-    let audience = format!("{}{}", base_uri(&headers), original.0.path_and_query().map(|p| p.as_str()).unwrap_or("/api/v1/user/loginv2"));
+    let audience = format!("{}{}", base_uri(&headers), original.0.path());
     let now = chrono::Utc::now().timestamp();
 
     match crate::auth::generate_token(email, &issuer, &audience, &state.security_key, now) {
@@ -163,12 +162,18 @@ pub async fn user_get_all(State(state): State<S>,Extension(actor):Extension<Auth
 }
 
 /// GET /api/v2/user/{id} → UserPO langsung (body bisa null dengan 200 jika tidak ketemu)
-pub async fn user_get_by_id(State(state): State<S>, original: axum::extract::OriginalUri,
+pub async fn user_get_by_id(State(state): State<S>, Extension(actor): Extension<AuthUser>, original: axum::extract::OriginalUri,
     id: Result<Path<i64>, axum::extract::rejection::PathRejection>) -> Response {
     let Ok(Path(id)) = id else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, original.0.path());
     };
+    if actor_ident(&state, &actor.0).await != Some(id) {
+        if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 2).await {
+            return super::security::failure(e, original.0.path());
+        }
+    }
     match state.repo.fetch_user_by_id(id).await {
+        Ok(Some(user)) if user["revisionState"]["deleted"] == true || !user["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
         Ok(Some(user)) => user_response(&state,user,original.0.path()).await,
         Ok(None) => errors::empty_body(StatusCode::OK),
         Err(e) => {
@@ -190,29 +195,38 @@ pub async fn user_create(State(state): State<S>, Extension(actor): Extension<Aut
     user.actor_ident=actor_ident(&state,&actor.0).await;
     match state.repo.create_user_model(user).await {
         Ok(created) => Json(created).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v2/user")
-        },
+        Err(e) => super::security::failure(e, "/api/v2/user"),
     }
 }
 
 /// POST /api/v2/user/change-password → 200 UserPO
-pub async fn user_change_password(State(state): State<S>, body: String) -> Response {
+pub async fn user_change_password(State(state): State<S>, Extension(actor): Extension<AuthUser>, body: String) -> Response {
     let req: ChangePasswordRequest = match crate::util::jackson_serde::parse_request(&body) {
         Ok(r) => r,
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user/change-password"),
     };
-    match state
-        .repo
-        .change_password(req.ident_user.unwrap_or(0), &req.new_password.unwrap_or_default())
+    let path = "/api/v2/user/change-password";
+    let (Some(id), Some(password)) = (req.ident_user, req.new_password) else {
+        return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+    };
+    if id <= 0 || password.trim().is_empty() {
+        return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+    }
+    if actor_ident(&state, &actor.0).await != Some(id) {
+        if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+            return super::security::failure(e, path);
+        }
+    }
+    match state.repo.change_password(id, &password)
         .await
     {
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v2/user/change-password")
-        },
+        Ok(mut updated) => {
+            for key in ["password","pwdHash","salt"] {
+                if let Some(value) = updated.get_mut(key) { *value = serde_json::Value::Null; }
+            }
+            Json(updated).into_response()
+        }
+        Err(e) => super::security::failure(e, path),
     }
 }
 
@@ -223,12 +237,12 @@ pub async fn user_update(State(state): State<S>, Extension(actor): Extension<Aut
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user"),
     };
     user.actor_ident=actor_ident(&state,&actor.0).await;
+    if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+        return super::security::failure(e, "/api/v2/user");
+    }
     match state.repo.update_user_model(user).await {
         Ok(updated) => Json(updated).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v2/user")
-        },
+        Err(e) => super::security::failure(e, "/api/v2/user"),
     }
 }
 
@@ -238,16 +252,16 @@ async fn user_response(state:&S,raw:serde_json::Value,path:&str)->Response {
     }
 }
 
-/// DELETE /api/v2/user/{id} → 200 `true`, atau 500 body KOSONG jika gagal
-pub async fn user_delete(State(state): State<S>, original: axum::extract::OriginalUri,
+/// DELETE /api/v2/user/{id} → 200 `true`, atau 404 body kosong jika tidak ditemukan
+pub async fn user_delete(State(state): State<S>, Extension(actor): Extension<AuthUser>, original: axum::extract::OriginalUri,
     id: Result<Path<i64>, axum::extract::rejection::PathRejection>) -> Response {
     let Ok(Path(id)) = id else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, original.0.path());
     };
-    match state.repo.delete_user(id).await {
+    match state.repo.remove_user(&actor.0, id).await {
         Ok(true) => (StatusCode::OK, Json(true)).into_response(),
-        Ok(false) => errors::empty_body(StatusCode::INTERNAL_SERVER_ERROR),
-        Err(_) => errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,original.0.path()),
+        Ok(false) => errors::empty_body(StatusCode::NOT_FOUND),
+        Err(e) => super::security::failure(e,original.0.path()),
     }
 }
 
@@ -261,19 +275,22 @@ pub async fn akun_get_all(State(state): State<S>, Extension(user): Extension<Aut
     match state.repo.fetch_akun_keuangan_by_email(&email).await {
         Ok(list) => (StatusCode::OK, Json(json!({ "data": list }))).into_response(),
         Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/akunkeuangan")
+            super::security::failure(e, "/api/v1/akunkeuangan")
         },
     }
 }
 
-/// GET /api/v1/akunkeuangan/{id} → AkunKeuanganPO (principal diabaikan di lookup lama)
-pub async fn akun_get_by_id(State(state): State<S>, original: axum::extract::OriginalUri,
+/// GET /api/v1/akunkeuangan/{id} → AkunKeuanganPO (hanya pemilik)
+pub async fn akun_get_by_id(State(state): State<S>, Extension(actor): Extension<AuthUser>, original: axum::extract::OriginalUri,
     id: Result<Path<i64>, axum::extract::rejection::PathRejection>) -> Response {
     let Ok(Path(id)) = id else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, original.0.path());
     };
+    let Some(owner) = actor_ident(&state, &actor.0).await else {
+        return errors::empty_body(StatusCode::FORBIDDEN);
+    };
     match state.repo.fetch_akun_by_id(id).await {
+        Ok(Some(akun)) if akun["idUser"] != owner || !akun["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
         Ok(Some(akun)) => (StatusCode::OK, Json(akun)).into_response(),
         Ok(None) => errors::empty_body(StatusCode::OK),
         Err(e) => {
@@ -309,8 +326,7 @@ pub async fn akun_create(State(state): State<S>, Extension(user): Extension<Auth
             if let Some(validation)=e.downcast_ref::<crate::db::ValidationError>() {
                 return (StatusCode::BAD_REQUEST,Json(json!({"response":validation.0}))).into_response();
             }
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/akunkeuangan")
+            super::security::failure(e, "/api/v1/akunkeuangan")
         },
     }
 }
@@ -324,10 +340,7 @@ pub async fn akun_update(State(state): State<S>, Extension(actor): Extension<Aut
     req.actor_ident=actor_ident(&state,&actor.0).await;
     match state.repo.update_akun_keuangan(req).await {
         Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/akunkeuangan")
-        },
+        Err(e) => super::security::failure(e, "/api/v1/akunkeuangan"),
     }
 }
 
@@ -373,7 +386,7 @@ pub async fn category_detail(
     let email = user.0;
     match state.repo.fetch_category_detail(id_akun, id_c, &email).await {
         Ok(Some(cat)) => (StatusCode::OK, Json(cat)).into_response(),
-        Ok(None) => errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/detail"),
+        Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/category/detail"),
         Err(e) => {
             tracing::error!("internal error: {}", e);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/detail")
@@ -382,33 +395,21 @@ pub async fn category_detail(
 }
 
 /// POST /api/v1/category → CategoryPO
-pub async fn category_create(State(state): State<S>, body: String) -> Response {
+pub async fn category_create(State(state): State<S>, Extension(actor): Extension<AuthUser>, body: String) -> Response {
     let cat: CategoryRequest = match crate::util::jackson_serde::parse_request(&body) {
         Ok(c) => c,
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/category"),
     };
-    match state.repo.create_category(cat).await {
-        Ok(created) => (StatusCode::OK, Json(created)).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category")
-        },
-    }
+    finance(&state, &actor, Change::Category(cat, true), "/api/v1/category").await
 }
 
 /// PUT /api/v1/category → CategoryPO
-pub async fn category_update(State(state): State<S>, body: String) -> Response {
+pub async fn category_update(State(state): State<S>, Extension(actor): Extension<AuthUser>, body: String) -> Response {
     let cat: CategoryRequest = match crate::util::jackson_serde::parse_request(&body) {
         Ok(c) => c,
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/category"),
     };
-    match state.repo.update_category(cat).await {
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category")
-        },
-    }
+    finance(&state, &actor, Change::Category(cat, false), "/api/v1/category").await
 }
 
 // ---------------------------------------------------------------------------
@@ -452,7 +453,7 @@ pub async fn tk_detail(
     let email = user.0;
     match state.repo.fetch_transaksi_detail(id_akun, id_tk, &email).await {
         Ok(Some(data)) => (StatusCode::OK, Json(serde_json::json!({ "data": data, "IdAkun": id_akun }))).into_response(),
-        Ok(None) => errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/detail"),
+        Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/transaksikeuangan/detail"),
         Err(e) => {
             tracing::error!("internal error: {}", e);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/detail")
@@ -461,33 +462,21 @@ pub async fn tk_detail(
 }
 
 /// POST /api/v1/transaksikeuangan → TransaksiKeuanganPO (internalreference di-generate @PrePersist)
-pub async fn tk_create(State(state): State<S>, body: String) -> Response {
+pub async fn tk_create(State(state): State<S>, Extension(actor): Extension<AuthUser>, body: String) -> Response {
     let tk: TransaksiKeuanganRequest = match crate::util::jackson_serde::parse_request(&body) {
         Ok(t) => t,
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/transaksikeuangan"),
     };
-    match state.repo.create_transaksi(tk).await {
-        Ok(created) => (StatusCode::OK, Json(created)).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan")
-        },
-    }
+    finance(&state, &actor, Change::Transaction(tk, true), "/api/v1/transaksikeuangan").await
 }
 
 /// PUT /api/v1/transaksikeuangan → TransaksiKeuanganPO
-pub async fn tk_update(State(state): State<S>, body: String) -> Response {
+pub async fn tk_update(State(state): State<S>, Extension(actor): Extension<AuthUser>, body: String) -> Response {
     let tk: TransaksiKeuanganRequest = match crate::util::jackson_serde::parse_request(&body) {
         Ok(t) => t,
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/transaksikeuangan"),
     };
-    match state.repo.update_transaksi(tk).await {
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(e) => {
-            tracing::error!("internal error: {}", e);
-            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan")
-        },
-    }
+    finance(&state, &actor, Change::Transaction(tk, false), "/api/v1/transaksikeuangan").await
 }
 
 // ---------------------------------------------------------------------------
@@ -498,7 +487,10 @@ pub async fn tk_update(State(state): State<S>, body: String) -> Response {
 /// SIDE EFFECT: tiap transaksi yang belum masuk settlement engine di-register
 /// sebagai commit action (resend SI notification). Fase 1: resend logika DB-level
 /// dijalankan; pengiriman JMS aktual adalah Fase 2.
-pub async fn integration_check(State(state): State<S>) -> Response {
+pub async fn integration_check(State(state): State<S>, Extension(actor): Extension<AuthUser>) -> Response {
+    if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+        return super::security::failure(e, "/api/v1/integration");
+    }
     match state.repo.fetch_transaksi_not_in_settlement_engine().await {
         Ok(list) => {
             let size = list.len();
@@ -530,12 +522,16 @@ pub async fn integration_check(State(state): State<S>) -> Response {
 /// - disableHtmlEscaping
 /// - compressedData byte[] → Gson default (array angka)
 pub async fn event_entries(
+    Extension(actor): Extension<AuthUser>,
     Query(params): Query<HashMap<String, String>>,
     State(state): State<S>,
 ) -> Response {
     let Some(event_id) = params.get("eventId") else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/event/evententries");
     };
+    if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+        return super::security::failure(e, "/event/evententries");
+    }
     match state.repo.fetch_event_entries(event_id).await {
         Ok(entries) => {
             // Gson menulis List kosong sebagai [], List null sebagai null
@@ -583,18 +579,39 @@ async fn actor_ident(state:&S,email:&str)->Option<i64> {
 }
 
 
-/// GET /admin — TEMUAN: sistem lama mengembalikan **500** Whitelabel
-/// (`{"timestamp":...,"status":500,"error":"Internal Server Error","path":"/admin"}`)
-/// karena template Thymeleaf `admin.html` tidak ditemukan. Perilaku ini
-/// DIPERTAHANKAN apa adanya (tidak diperbaiki diam-diam).
-pub async fn admin_broken() -> Response {
-    let mut response = errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/admin");
-    response.headers_mut().insert(axum::http::header::CONTENT_TYPE,
-        "application/json;charset=UTF-8".parse().unwrap());
-    response
+async fn finance(state: &S, actor: &AuthUser, change: Change, path: &str) -> Response {
+    match state.repo.finance_change(&actor.0, change).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => super::security::failure(e, path),
+    }
 }
 
-/// Spring handles OPTIONS for an unconstrained @RequestMapping itself.
+pub async fn archive(
+    State(state): State<S>, Extension(actor): Extension<AuthUser>,
+    uri: axum::extract::OriginalUri, matched: axum::extract::MatchedPath,
+    id: Result<Path<i64>, axum::extract::rejection::PathRejection>,
+) -> Response {
+    let Ok(Path(id)) = id else {
+        return errors::whitelabel_error(StatusCode::BAD_REQUEST, uri.path());
+    };
+    let change = match matched.as_str() {
+        "/api/v1/akunkeuangan/:id" => Change::ArchiveAccount(id),
+        "/api/v1/category/:id" => Change::ArchiveCategory(id),
+        "/api/v1/transaksikeuangan/:id" => Change::ArchiveTransaction(id),
+        _ => return errors::whitelabel_error(StatusCode::NOT_FOUND, uri.path()),
+    };
+    finance(&state, &actor, change, uri.path()).await
+}
+
+/// Authenticated admin access check, retaining the legacy envelope.
+pub async fn admin(State(state): State<S>, Extension(actor): Extension<AuthUser>) -> Response {
+    if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+        return super::security::failure(e, "/admin");
+    }
+    Json(json!({"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,false),
+        "status":200,"error":null,"path":"/admin"})).into_response()
+}
+
 pub async fn admin_options() -> Response {
-    ([(axum::http::header::ALLOW, "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS")], ()).into_response()
+    ([(axum::http::header::ALLOW, "GET,HEAD,OPTIONS")], ()).into_response()
 }

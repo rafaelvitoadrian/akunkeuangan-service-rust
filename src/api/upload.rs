@@ -87,7 +87,8 @@ fn set_filename_ending_to_temp(filename: &str) -> String {
 
 /// POST /fileupload/*
 pub async fn upload(
-    Extension(_user): Extension<AuthUser>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::AppState>>,
+    Extension(user): Extension<AuthUser>,
     headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
@@ -104,7 +105,7 @@ pub async fn upload(
 
     // Role check SEBELUM membaca body (Java: di dalam try, sebelum persist)
     let roles = parse_roles(roles_header.as_deref());
-    if !cfg.has_role(&roles) {
+    if !cfg.has_role(&roles) || state.repo.require_function(&user.0, "UserAccount", 4).await.is_err() {
         return crate::api::errors::empty_body(StatusCode::UNAUTHORIZED);
     }
 
@@ -116,18 +117,24 @@ pub async fn upload(
             original_filename = field.file_name().map(|s| s.to_string());
             match field.bytes().await {
                 Ok(b) => bytes = b.to_vec(),
-                Err(_) => return crate::api::errors::empty_body(StatusCode::INTERNAL_SERVER_ERROR),
+                Err(_) => return crate::api::errors::empty_body(StatusCode::BAD_REQUEST),
             }
             break;
         }
     }
 
     let Some(original) = original_filename else {
-        return crate::api::errors::empty_body(StatusCode::INTERNAL_SERVER_ERROR);
+        return crate::api::errors::empty_body(StatusCode::BAD_REQUEST);
     };
 
     let filters = parse_filter(filter_header.as_deref());
     let postfix = filters.get("PARTICIPANT").map(|s| s.as_str());
+
+    let safe = |s: &str| !s.is_empty() && s != "." && s != ".."
+        && !s.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '"'));
+    if !safe(&original) || !safe(postfix.unwrap_or("null")) {
+        return crate::api::errors::empty_body(StatusCode::BAD_REQUEST);
+    }
 
     // System.currentTimeMillis()
     let millis = std::time::SystemTime::now()
@@ -142,12 +149,17 @@ pub async fn upload(
     let temp_path = dir.join(&temp_name);
     let final_path = dir.join(&new_name);
 
-    // copy(InputStream, temp) lalu move(temp, final)
-    if std::fs::write(&temp_path, &bytes).is_err() {
-        return crate::api::errors::empty_body(StatusCode::INTERNAL_SERVER_ERROR);
+    // Exclusive creation and publication prevent overwriting another upload.
+    use std::io::Write;
+    if new_name.len() > 255 || temp_path == final_path {
+        return crate::api::errors::empty_body(StatusCode::BAD_REQUEST);
     }
-    if std::fs::rename(&temp_path, &final_path).is_err() {
-        let _ = std::fs::remove_file(&temp_path);
+    let Ok(mut file) = std::fs::File::create_new(&temp_path) else {
+        return crate::api::errors::empty_body(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let result = file.write_all(&bytes).and_then(|_| std::fs::hard_link(&temp_path, &final_path));
+    let _ = std::fs::remove_file(&temp_path);
+    if result.is_err() {
         return crate::api::errors::empty_body(StatusCode::INTERNAL_SERVER_ERROR);
     }
 

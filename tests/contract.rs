@@ -21,7 +21,7 @@ async fn admin_request_mapping_accepts_standard_methods_and_spring_options() {
         let (status, _, body) = h.send(Request::builder().method(method).uri("/admin")
             .header(header::AUTHORIZATION, format!("Bearer {}", h.token()))
             .body(Body::empty()).unwrap()).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method}");
+        assert_eq!(status, if matches!(method,"GET"|"HEAD") { StatusCode::OK } else { StatusCode::METHOD_NOT_ALLOWED }, "{method}");
         if method == "HEAD" { assert!(body.is_empty()); }
         else { assert_eq!(json(&body)["path"], "/admin"); }
     }
@@ -29,7 +29,7 @@ async fn admin_request_mapping_accepts_standard_methods_and_spring_options() {
         .header(header::AUTHORIZATION, format!("Bearer {}", h.token()))
         .body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::ALLOW], "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
+    assert_eq!(headers[header::ALLOW], "GET,HEAD,OPTIONS");
     assert!(body.is_empty());
 }
 
@@ -363,7 +363,7 @@ async fn user_response_uses_current_dto_and_retains_credential_fields() {
     assert_eq!(user["ident"], 1);
     assert_eq!(user["lifecycleEntity"]["identEntity"], 1);
     assert!(user.get("id").is_none());
-    // TEMUAN: field sensitif bocor di sistem lama — dipertahankan
+    for key in ["password", "pwdHash", "salt"] { assert!(user[key].is_null()); }
     assert!(user.get("pwdHash").is_some(), "pwdHash harus ada (temuan lama)");
     assert!(user.get("password").is_some(), "password harus ada (temuan lama)");
     assert!(user.get("salt").is_some(), "salt harus ada (temuan lama)");
@@ -403,8 +403,8 @@ async fn missing_details_and_invalid_ids_match_spring_errors() {
     for (path, expected) in [
         ("/api/v2/user/abc", StatusCode::BAD_REQUEST),
         ("/api/v1/akunkeuangan/abc", StatusCode::BAD_REQUEST),
-        ("/api/v1/category/detail?idAkun=1&idC=999999", StatusCode::INTERNAL_SERVER_ERROR),
-        ("/api/v1/transaksikeuangan/detail?idAkun=1&idTk=999999", StatusCode::INTERNAL_SERVER_ERROR),
+        ("/api/v1/category/detail?idAkun=1&idC=999999", StatusCode::NOT_FOUND),
+        ("/api/v1/transaksikeuangan/detail?idAkun=1&idTk=999999", StatusCode::NOT_FOUND),
     ] {
         let (status, headers, body) = h.get_auth(path).await;
         assert_eq!(status, expected, "{path}");
@@ -518,7 +518,7 @@ async fn method_not_allowed_405_whitelabel_matches_golden_shape() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. DELETE user — kontrak aneh: false → 500 body kosong
+// 5. DELETE user — false → 404 body kosong
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -539,7 +539,7 @@ async fn delete_existing_user_returns_true() {
 }
 
 #[tokio::test]
-async fn delete_missing_user_returns_500_empty_body() {
+async fn delete_missing_user_returns_404_empty_body() {
     let h = Harness::new();
     let (status, _, body) = h
         .send(
@@ -551,7 +551,7 @@ async fn delete_missing_user_returns_500_empty_body() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.is_empty(), "body harus kosong, dapat: {body}");
 }
 

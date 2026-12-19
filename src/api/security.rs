@@ -13,6 +13,19 @@ use axum::{
 use std::sync::Arc;
 
 pub fn failure(error: anyhow::Error, path: &str) -> Response {
+    use crate::db::finance::Rejected;
+    if let Some(reason) = error.downcast_ref::<Rejected>() {
+        let status = match reason {
+            Rejected::Invalid => StatusCode::BAD_REQUEST,
+            Rejected::Missing => StatusCode::NOT_FOUND,
+            Rejected::Conflict => StatusCode::CONFLICT,
+        };
+        return errors::whitelabel_error(status, path);
+    }
+    #[cfg(feature = "postgres")]
+    if matches!(error.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::RowNotFound)) {
+        return errors::whitelabel_error(StatusCode::NOT_FOUND, path);
+    }
     if let Some(denied) = error.downcast_ref::<AccessDenied>() {
         return (
             StatusCode::NOT_ACCEPTABLE,
@@ -20,12 +33,21 @@ pub fn failure(error: anyhow::Error, path: &str) -> Response {
         )
             .into_response();
     }
-    // AkunValidationException (unlike AkunRestValidationException) is not
-    // handled by Java's 400 advice; role business validation remains 500.
+    #[cfg(feature = "postgres")]
+    if let Some(sqlx::Error::Database(db)) = error.downcast_ref::<sqlx::Error>() {
+        if db.is_unique_violation() || db.is_foreign_key_violation() {
+            return errors::whitelabel_error(StatusCode::CONFLICT, path);
+        }
+    }
     tracing::error!(error=%error, path, "security operation failed");
     errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, path)
 }
 async fn read(state: Arc<AppState>, actor: AuthUser, query: SecurityQuery, path: &str) -> Response {
+    if !matches!(query, SecurityQuery::AuthorizedProfiles) {
+        if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 2).await {
+            return failure(e, path);
+        }
+    }
     match state.repo.security_query(query, &actor.0).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => failure(error, path),
@@ -66,6 +88,7 @@ pub async fn write(
     State(state): State<Arc<AppState>>,
     Extension(actor): Extension<AuthUser>,
     uri: OriginalUri,
+    method: axum::http::Method,
     headers: HeaderMap,
     body: String,
 ) -> Response {
@@ -84,6 +107,7 @@ pub async fn write(
     let profile = || bind_form::<ProfileRequest>(uri.0.query(), &body, is_form);
     let command = match uri.0.path().rsplit('/').next().unwrap_or("") {
         "create-user-role" => role().map(SecurityWrite::CreateRole),
+        "update-user-role" if method == axum::http::Method::DELETE => role().map(SecurityWrite::DeleteRole),
         "update-user-role" => role().map(SecurityWrite::UpdateRole),
         "delete-user-role" => role().map(SecurityWrite::DeleteRole),
         "create-permission-profile" => profile().map(SecurityWrite::CreateProfile),

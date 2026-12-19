@@ -22,7 +22,7 @@ pub type DynRepo = Arc<dyn db::Repository>;
 
 pub struct AppState {
     pub repo: DynRepo,
-    /// JWT key — random per-boot (default) atau statis saat SYSTEMPROP is.test=true
+    /// JWT key — random per boot in the server. Fixtures inject a separate test key.
     pub security_key: auth::SecurityKey,
 }
 
@@ -73,7 +73,9 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .put(api::routes::akun_update),
         )
         .route("/api/v1/akunkeuangan/test", get(api::routes::akun_test))
-        .route("/api/v1/akunkeuangan/:id", get(api::routes::akun_get_by_id))
+        .route("/api/v1/akunkeuangan/:id", get(api::routes::akun_get_by_id).delete(api::routes::archive))
+        .route("/api/v1/category/:id", axum::routing::delete(api::routes::archive))
+        .route("/api/v1/transaksikeuangan/:id", axum::routing::delete(api::routes::archive))
         // CategoryController
         .route(
             "/api/v1/category",
@@ -106,14 +108,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/fileupload", post(api::upload::upload))
         .route("/fileupload/", post(api::upload::upload))
         .route("/fileupload/*tail", post(api::upload::upload))
-        // AdminController — TEMUAN: di sistem berjalan selalu 500 (template hilang);
-        // perilaku lama dipertahankan (lihat docs/OPEN-QUESTIONS.md)
-        .route("/admin", get(api::routes::admin_broken)
-            .post(api::routes::admin_broken)
-            .put(api::routes::admin_broken)
-            .patch(api::routes::admin_broken)
-            .delete(api::routes::admin_broken)
-            .options(api::routes::admin_options))
+        .route("/admin", get(api::routes::admin).options(api::routes::admin_options))
         // 405 Whitelabel (Spring Boot juga JSON)
         .method_not_allowed_fallback(api::routes::fallback_405)
         .fallback(api::routes::fallback_404)

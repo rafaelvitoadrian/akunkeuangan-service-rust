@@ -71,6 +71,11 @@ pub async fn authenticate(
 
     match validate_token(token.trim(), &state.security_key) {
         Some(email) => {
+            match state.repo.session_active(&email).await {
+                Ok(true) => (),
+                Ok(false) => return crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
+                Err(_) => return crate::api::errors::empty_body(StatusCode::SERVICE_UNAVAILABLE),
+            }
             req.extensions_mut().insert(AuthUser(email));
             next.run(req).await
         }

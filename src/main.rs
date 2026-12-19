@@ -35,15 +35,9 @@ async fn run() -> Result<()> {
 
     let repo: DynRepo = build_repo().await?;
 
-    // is.test dari tabel SYSTEMPROP (AkunConfigurationCache lama)
-    let is_test = repo.get_system_prop_bool("is.test").await.unwrap_or(false);
-    if is_test {
-        tracing::warn!("SYSTEMPROP is.test=true → JWT key statis 1234567890123456");
-    }
-
     let state = Arc::new(AppState {
         repo,
-        security_key: auth::SecurityKey::new(is_test),
+        security_key: auth::SecurityKey::new(false),
     });
 
     let app = router(state);

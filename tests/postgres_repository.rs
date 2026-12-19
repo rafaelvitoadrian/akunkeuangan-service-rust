@@ -116,7 +116,7 @@ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_
             .fetch_one(&pool)
             .await
             .unwrap(),
-        2
+        3
     );
     sqlx::query("UPDATE _sqlx_migrations SET checksum=decode('00','hex')")
         .execute(&pool)
@@ -263,12 +263,12 @@ async fn large_transaction_list_preserves_complete_legacy_response() {
     }
     assert_eq!(repo.fetch_transaksi_list_json(account_id, "stranger@example.test").await.unwrap(), serde_json::to_vec(&json!({"data":[],"IdAkun":account_id})).unwrap());
     // Changing category/account data must be visible immediately (no cache
-    // shared across requests), including the historical null-activation error.
+    // shared across requests), even for historical rows with no activation.
     sqlx::query("UPDATE category SET category_name='updated' WHERE id=1").execute(&pool).await.unwrap();
     let updated: Value = serde_json::from_slice(&repo.fetch_transaksi_list_json(account_id, "list@example.test").await.unwrap()).unwrap();
     assert!(updated["data"].as_array().unwrap().iter().filter(|v|v["category"]["id"]==1).all(|v|v["category"]["category_name"]=="updated"));
     sqlx::query("UPDATE akunkeuangan SET ident_activationtype=NULL WHERE id=$1").bind(related_id).execute(&pool).await.unwrap();
-    assert!(repo.fetch_transaksi_list_json(account_id, "list@example.test").await.is_err());
+    assert!(repo.fetch_transaksi_list_json(account_id, "list@example.test").await.is_ok());
     pool.close().await;
     db.finish().await;
 }
@@ -601,7 +601,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         )
         .await
         .0,
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::CONFLICT
     );
     for bad in [
         "shortname=x&activationStatus=invalid",
@@ -717,7 +717,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         send(&app, "PUT", base, Some(&admin), &bad.to_string(), jm)
             .await
             .0,
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
         repo.fetch_user_by_id(user_id).await.unwrap().unwrap(),
@@ -803,6 +803,12 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         deactivated["deactivationDate"],
         akunkeuangan_service::util::app_now().date().to_string()
     );
+    assert_eq!(send(&app,"GET",base,Some(&viewer),"",jm).await.0, StatusCode::NOT_ACCEPTABLE);
+    let (_, disposable) = send(&app,"POST",&format!("{base}/create-user-role"),Some(&admin),
+        "shortname=TEMPORARY&name=Temporary&activationStatus=Active",form).await;
+    let legacy = format!("{base}/update-user-role?identUserRole={}",disposable["identUserRole"]);
+    assert_eq!(send(&app,"DELETE",&legacy,Some(&admin),"",form).await,(StatusCode::OK,Value::Null));
+    assert_eq!(send(&app,"DELETE",&legacy,Some(&admin),"",form).await.0,StatusCode::NOT_FOUND);
     // Referenced role deletion rolls back; an independent role can be removed.
     assert_eq!(
         send(
@@ -815,7 +821,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         )
         .await
         .0,
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::CONFLICT
     );
     let (_, unused) = send(
         &app,
@@ -867,7 +873,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         )
         .await
         .0,
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::CONFLICT
     );
     assert_eq!(
         send(
@@ -880,7 +886,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
         )
         .await
         .0,
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::CONFLICT
     );
     drop(app);
     drop(repo);
@@ -1247,5 +1253,293 @@ async fn postgres_http_contract_auth_validation_and_frontend_payloads() {
         (StatusCode::SERVICE_UNAVAILABLE, json!({"status":"DOWN"}))
     );
     pool.close().await;
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "disposable PostgreSQL required"]
+async fn http_finance_and_user_archive_respect_ownership_permissions_and_json() {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    repo.bootstrap_user("admin@example.test", "initial")
+        .await
+        .unwrap();
+    let app = router(Arc::new(AppState {
+        repo: repo.clone(),
+        security_key: auth::SecurityKey::Test,
+    }));
+    let admin = signed("admin@example.test");
+    let member = signed("member@example.test");
+    let jm = "application/json";
+    let user = json!({"email":"member@example.test","name":"Member","username":"member",
+        "password":"initial","lifecycleEntity":{"identActivationType":1}});
+    let (status, created) = send(
+        &app,
+        "POST",
+        "/api/v2/user",
+        Some(&admin),
+        &user.to_string(),
+        jm,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/v2/user",
+            Some(&admin),
+            &user.to_string(),
+            jm
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let uid = created["ident"].as_i64().unwrap();
+    for field in ["password", "salt", "pwdHash"] {
+        assert_eq!(created.get(field), Some(&Value::Null));
+    }
+    let admin_id = repo
+        .resolve_actor_ident("admin@example.test")
+        .await
+        .unwrap()
+        .unwrap();
+    let admin_path = format!("/api/v2/user/{admin_id}");
+    for (method, path, body) in [
+        ("PUT", "/api/v2/user", user.to_string()),
+        ("DELETE", admin_path.as_str(), String::new()),
+        (
+            "POST",
+            "/api/v2/user/change-password",
+            json!({"identUser":admin_id,"newPassword":"other"}).to_string(),
+        ),
+        ("GET", "/admin", String::new()),
+        ("GET", "/api/v1/integration", String::new()),
+        ("GET", "/event/evententries?eventId=1", String::new()),
+    ] {
+        assert_eq!(
+            send(&app, method, path, Some(&member), &body, jm).await.0,
+            StatusCode::NOT_ACCEPTABLE,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/v2/user/create-user-role",
+            Some(&member),
+            "shortname=STAFF",
+            "application/x-www-form-urlencoded"
+        )
+        .await
+        .0,
+        StatusCode::NOT_ACCEPTABLE
+    );
+    assert_eq!(
+        send(&app, "DELETE", &admin_path, Some(&admin), "", jm)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let (status, pwd) = send(
+        &app,
+        "POST",
+        "/api/v2/user/change-password",
+        Some(&member),
+        &json!({"identUser":uid,"newPassword":"changed"}).to_string(),
+        jm,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for field in ["password", "salt", "pwdHash"] {
+        assert_eq!(pwd.get(field), Some(&Value::Null));
+    }
+    let account = "/api/v1/akunkeuangan";
+    let cat = "/api/v1/category";
+    let tk = "/api/v1/transaksikeuangan";
+    let (status, a) = send(
+        &app,
+        "POST",
+        account,
+        Some(&member),
+        r#"{"name":"Test","accountType":1,"lifecycleEntity":{"identActivationType":1}}"#,
+        jm,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{a}");
+    let aid = a["id"].as_i64().unwrap();
+    let ap = format!("{account}/{aid}");
+    let up = format!("/api/v2/user/{uid}");
+    assert_eq!(
+        send(&app, "DELETE", &up, Some(&admin), "", jm).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send(&app, "GET", &ap, Some(&admin), "", jm).await,
+        (StatusCode::OK, Value::Null)
+    );
+    let (_, other) = send(
+        &app,
+        "POST",
+        account,
+        Some(&admin),
+        r#"{"name":"Other","accountType":1,"lifecycleEntity":{"identActivationType":1}}"#,
+        jm,
+    )
+    .await;
+    let other_id = other["id"].as_i64().unwrap();
+    let mut category = json!({"category_name":"Books","category_type":1,"akunKeuangan":{"id":aid}});
+    assert_eq!(
+        send(&app, "POST", cat, Some(&admin), &category.to_string(), jm)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, c) = send(&app, "POST", cat, Some(&member), &category.to_string(), jm).await;
+    assert_eq!(status, StatusCode::OK, "{c}");
+    let cid = c["id"].as_i64().unwrap();
+    category["id"] = json!(cid);
+    category["category_name"] = json!("Updated");
+    let mut moved = category.clone();
+    moved["akunKeuangan"]["id"] = json!(other_id);
+    assert_eq!(
+        send(&app, "PUT", cat, Some(&admin), &moved.to_string(), jm)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            tk,
+            Some(&admin),
+            &json!({"name":"Other","idAkunKeuangan":other_id,
+        "category":{"id":cid},"nominal":10})
+            .to_string(),
+            jm
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let mut transaction = json!({"name":"Payment","idAkunKeuangan":aid,"category":{"id":cid},"jenis":2,"nominal":12.5});
+    let (status, t) = send(
+        &app,
+        "POST",
+        tk,
+        Some(&member),
+        &transaction.to_string(),
+        jm,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    let tid = t["id"].as_i64().unwrap();
+    transaction["id"] = json!(tid);
+    transaction["nominal"] = json!(25);
+    for (path, body) in [
+        (cat, category),
+        (tk, transaction),
+        (
+            account,
+            json!({"name":"New","lifecycleEntity":{"identEntity":aid,"identActivationType":1}}),
+        ),
+    ] {
+        assert_eq!(
+            send(&app, "PUT", path, Some(&admin), &body.to_string(), jm)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&app, "PUT", path, Some(&member), &body.to_string(), jm)
+                .await
+                .0,
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+    let cp = format!("{cat}/{cid}");
+    let tp = format!("{tk}/{tid}");
+    for path in [&ap, &cp] {
+        assert_eq!(
+            send(&app, "DELETE", path, Some(&member), "", jm).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    let cd = format!("{cat}/detail?idAkun={aid}&idC={cid}");
+    let td = format!("{tk}/detail?idAkun={aid}&idTk={tid}");
+    assert_eq!(
+        send(&app, "GET", &cd, Some(&member), "", jm).await.1["category_name"],
+        "Updated"
+    );
+    assert_eq!(
+        send(&app, "GET", &td, Some(&member), "", jm).await.1["data"]["nominal"],
+        25
+    );
+    for path in [&tp, &cp, &ap] {
+        assert_eq!(
+            send(&app, "DELETE", path, Some(&admin), "", jm).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send(&app, "DELETE", path, Some(&member), "", jm).await,
+            (StatusCode::OK, json!(true)),
+            "{path}"
+        );
+        assert_eq!(
+            send(&app, "DELETE", path, Some(&member), "", jm).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    for path in [&cd, &td] {
+        assert_eq!(
+            send(&app, "GET", path, Some(&member), "", jm).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    for path in [
+        account.to_string(),
+        format!("{cat}/lists?idAkun={aid}"),
+        format!("{tk}/lists?idAkun={aid}"),
+    ] {
+        assert_eq!(
+            send(&app, "GET", &path, Some(&member), "", jm).await.1["data"],
+            json!([])
+        );
+    }
+    assert_eq!(
+        send(&app, "DELETE", &up, Some(&admin), "", jm).await,
+        (StatusCode::OK, json!(true))
+    );
+    assert_eq!(
+        send(&app, "DELETE", &up, Some(&admin), "", jm).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, "GET", account, Some(&member), "", jm).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(!repo
+        .authenticate_user_v2("member@example.test", "changed")
+        .await
+        .unwrap());
+    assert!(!repo
+        .authenticate_user_by_email("member@example.test", "changed")
+        .await
+        .unwrap());
+    assert_eq!(
+        send(&app, "GET", "/api/v2/user", Some(&admin), "", jm)
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(app);
+    drop(repo);
     db.finish().await;
 }

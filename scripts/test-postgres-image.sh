@@ -60,6 +60,11 @@ token=$(docker exec "$api" curl --fail --silent --max-time 10 -X POST \
     --data 'email=smoke%40example.test&password=isolated_app_password' \
     http://localhost:8080/api/v1/user/loginv2 | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 test -n "$token"
+expect_status 200 -H "Authorization: Bearer $token" -H "roles: Administration" \
+    -F "file=@/etc/hostname;filename=sample.txt" http://localhost:8080/fileupload
+expect_status 200 -H "Authorization: Bearer $token" http://localhost:8080/admin
+expect_status 200 -H "Authorization: Bearer $token" http://localhost:8080/api/v1/integration
+expect_status 200 -H "Authorization: Bearer $token" 'http://localhost:8080/event/evententries?eventId=1'
 users=$(docker exec "$api" curl --fail --silent --max-time 10 \
     -H "Authorization: Bearer $token" http://localhost:8080/api/v2/user)
 printf '%s' "$users" | grep -q '^\['

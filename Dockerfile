@@ -42,6 +42,8 @@ ENV REPO_BACKEND=postgres \
 COPY --from=build /build/target/release/akunkeuangan_service /usr/local/bin/akunkeuangan_service
 COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/akunkeuangan-service-rust/
 WORKDIR /app
+RUN install -d -m 0700 -o 65532 -g 65532 /app/uploads
+ENV FILETRANSFER_TARGET_DIRECTORY=/app/uploads
 USER 65532:65532
 EXPOSE 9091
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \

@@ -30,18 +30,22 @@ Deployment berjalan bergantian agar run lama tidak menimpa run baru.
 | `RUST_LOG` | `info` |
 | `CORS_ALLOWED_ORIGINS` | opsional: origin frontend, dipisahkan koma tanpa trailing slash |
 
-Gunakan URL private dari PostgreSQL dalam project/environment yang sama.
+Gunakan URL private jika PostgreSQL berada di project dan environment yang sama.
+Untuk API dan PostgreSQL di project terpisah, simpan `DATABASE_PUBLIC_URL`
+PostgreSQL sebagai `DATABASE_URL` di Variables service API. Gunakan TLS
+untuk koneksi lintas project.
 `DATABASE_PASSWORD` tidak perlu diisi jika password sudah ada dalam URL;
 hapus nilai lama karena variable ini akan menimpa password dari URL.
 Aplikasi mendengarkan `0.0.0.0` dan mengutamakan `PORT` dari Railway.
 Jika membuat domain publik, samakan target port dengan `PORT` efektif
 (default image `9091`). Tidak perlu mengganti start command Docker.
 
-Untuk membuat akun pertama, isi sementara `POSTGRES_BOOTSTRAP_USER` dengan
-`email|password` milik Anda. Jika akun tersebut memang perlu hak approve
-UserAccount, isi juga `POSTGRES_BOOTSTRAP_ADMIN_EMAIL` dengan email yang sama.
-Hapus kedua variable setelah provisioning berhasil. Jangan memasukkan
-kredensial ke Git, workflow, atau chat.
+Untuk membuat administrator pertama, isi sementara `POSTGRES_BOOTSTRAP_USER`
+dengan `email|password` milik Anda. Akun baru otomatis mendapat hak admin.
+Untuk memberikan hak tersebut ke akun yang sudah ada, gunakan
+`POSTGRES_BOOTSTRAP_ADMIN_EMAIL` dengan email akun itu. Hapus variabel
+bootstrap setelah provisioning berhasil. Jangan memasukkan kredensial
+ke Git, workflow, atau chat.
 
 Migrasi SQL dijalankan sebelum HTTP mulai mendengarkan; readiness memeriksa
 database. Jangan tambahkan pre-deploy migrasi kedua.

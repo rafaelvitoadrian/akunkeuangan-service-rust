@@ -184,7 +184,10 @@ pub fn user_model(raw: &Value, profiles: Value, actor: Option<Value>) -> Value {
         .or_else(|| raw["ident"].as_i64())
         .unwrap_or(0);
     let mut result = base(id);
-    for key in ["name", "email", "username", "pwdHash", "password", "salt"] {
+    for key in ["pwdHash", "password", "salt"] {
+        result[key] = Value::Null;
+    }
+    for key in ["name", "email", "username"] {
         result[key] = raw[key].clone();
     }
     let mut lifecycle = json!({"identEntity":id,"workflowStatus":null,"lastUpdateUser":actor});

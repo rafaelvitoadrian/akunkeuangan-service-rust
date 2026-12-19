@@ -152,7 +152,7 @@ impl SecurityGraph {
         let raw = self.users.get(&id).context("referenced user not found")?;
         let legacy_crash = std::env::var("LEGACY_NULL_ACTIVATION_CRASH")
             .map(|v| !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
+            .unwrap_or(false);
         ensure!(
             !(raw["activationType"].is_null() && legacy_crash),
             "null value was assigned to ident_activationtype (legacy behaviour: HTTP 500)"
@@ -209,7 +209,7 @@ impl SecurityGraph {
     pub fn master_users(&self) -> Result<Vec<Value>> {
         self.users
             .iter()
-            .filter(|(_, raw)| raw["identMaster"].is_null())
+            .filter(|(_, raw)| raw["identMaster"].is_null() && raw["revisionState"]["deleted"] != true)
             .map(|(id, _)| self.assemble_user(self.user(*id)?))
             .collect()
     }

@@ -8,9 +8,36 @@ for a private reporting channel without posting exploit details or secrets.
 Do not include production credentials, financial records, password hashes,
 access tokens or database dumps in public issues or merge requests.
 
-Legacy compatibility has security limits: password formats and user DTO
-fields follow the existing API, which includes stored credential fields;
-JWT keys rotate on normal startup. Use one replica and expect login again
-after restart. Do not enable the test signing key on a public deployment.
-Use TLS, configure CORS explicitly, and keep the API behind appropriate
-network access controls. Do not treat v1.0.0 as a completed security audit.
+The PostgreSQL service keeps the legacy user response keys `password`,
+`pwdHash` and `salt` with null values. Both legacy password formats remain
+in the database for compatibility. Use HTTPS and send login fields via a
+form body to keep credentials out of URL logs. Configure rate limiting at
+the gateway and allow only trusted frontend origins. JWT keys rotate at
+startup, so run one replica and sign in again after each deployment.
+Password changes alone do not immediately expire existing JWTs. Deactivated
+and deleted users lose access on their next authenticated request.
+
+## PostgreSQL API behavior
+
+- DELETE `/api/v1/akunkeuangan/{id}`, `/api/v1/category/{id}` and
+  `/api/v1/transaksikeuangan/{id}` archive records owned by the signed-in
+  user. No request body is required. Success returns HTTP 200 and JSON
+  `true`. Missing or inaccessible records return 404. Active dependencies
+  return 409. Archive transactions before categories and accounts.
+- DELETE `/api/v2/user/{id}` accepts a master user ID. An administrator
+  cannot remove their own account or a user with unarchived accounts.
+  Pending revisions retain their lifecycle restrictions. Deleted users
+  retain their data and email reservation.
+- Both role DELETE paths accept the existing `identUserRole` form or
+  query parameter and return an empty 200 response. Internal and referenced
+  roles return 409. Deactivating a profile preserves its role links.
+- UserAccount level 4 is required for user administration, role/profile
+  writes, global audit and integration reads, GET `/admin` and file upload.
+  Users can change their own password. Upload also requires a configured
+  role header. Files in the default container directory are ephemeral.
+- GET `/admin` checks administrator access using the existing JSON keys.
+  Unsupported mutations return 405. The integration endpoint reports a
+  count only. External JMS delivery is outside this implementation.
+
+Use PostgreSQL in production. Memory fixtures and Oracle are outside the
+scope of these PostgreSQL checks. Keep database backups and test restores.

@@ -3,6 +3,9 @@
 use super::json_shape::{self, Lifecycle};
 use super::postgres_lifecycle::{self as lc_sql, Fields};
 use super::Repository;
+use super::finance::{Change, Rejected};
+#[path = "postgres_finance.rs"]
+mod finance;
 use crate::models::*;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -113,8 +116,8 @@ impl PostgresRepo {
         for (table, cols) in [
             ("USERS", format!("{USER_COLS},{LC_COLS}")),
             ("AKUNKEUANGAN", format!("{AKUN_COLS},{LC_COLS}")),
-            ("CATEGORY", format!("{CATEGORY_COLS},ID_AKUNTRANSAKSI")),
-            ("TRANSAKSIKEUANGAN", format!("{TK_COLS},CATEGORY_ID")),
+            ("CATEGORY", format!("{CATEGORY_COLS},ID_AKUNTRANSAKSI,archived_at")),
+            ("TRANSAKSIKEUANGAN", format!("{TK_COLS},CATEGORY_ID,archived_at")),
             ("SYSTEMPROP", "PROPNAME,PROPVALUE".into()),
             ("USERROLE", "ID,SHORTNAME,NAME,ACTIVATION_STATUS,INTERNAL".into()),
             ("PERMISSIONPROFILE", "ID,NAME,USER_ID,DEACTIVATION_DATE".into()),
@@ -247,7 +250,7 @@ fn read_lifecycle(row: &PgRow, off: usize, strict: bool) -> Result<Lifecycle> {
     let act: Option<i64> = row.try_get(off + 5)?;
     let legacy_crash = std::env::var("LEGACY_NULL_ACTIVATION_CRASH")
         .map(|v| !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true);
+        .unwrap_or(false);
     ensure!(
         !(strict && act.is_none() && legacy_crash),
         "null value was assigned to ident_activationtype (legacy behaviour: HTTP 500)"
@@ -341,7 +344,7 @@ pub(super) async fn load_lifecycle(
 }
 async fn load_akun_value(conn: &mut PgConnection, id: i64) -> Result<Option<Value>> {
     sqlx::query(&format!(
-        "SELECT {AKUN_COLS},{LC_COLS} FROM AKUNKEUANGAN WHERE ID=$1"
+        "SELECT {AKUN_COLS},{LC_COLS} FROM AKUNKEUANGAN WHERE ID=$1 AND ident_revisionstate IS DISTINCT FROM 6"
     ))
     .bind(id)
     .fetch_optional(conn)
@@ -387,8 +390,8 @@ struct TransactionList {
 }
 
 async fn load_transaction_list(conn: &mut PgConnection, account: i64, email: &str) -> Result<TransactionList> {
-    let rows = sqlx::query(&format!("SELECT {TK_COLS},CATEGORY_ID FROM TRANSAKSIKEUANGAN tk WHERE tk.ID_AKUNTRANSAKSI=$1 \
-        AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND ak.IDENT_MASTER IS NULL AND ak.ID=$1 AND u.EMAIL=$2) ORDER BY tk.TRANSAKSI_DATE DESC"))
+    let rows = sqlx::query(&format!("SELECT {TK_COLS},CATEGORY_ID FROM TRANSAKSIKEUANGAN tk WHERE tk.archived_at IS NULL AND tk.ID_AKUNTRANSAKSI=$1 \
+        AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND u.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND ak.IDENT_MASTER IS NULL AND ak.ID=$1 AND u.EMAIL=$2) ORDER BY tk.TRANSAKSI_DATE DESC"))
         .bind(account).bind(email).fetch_all(&mut *conn).await?;
     let mut category_ids = HashSet::new();
     for row in &rows {
@@ -396,8 +399,10 @@ async fn load_transaction_list(conn: &mut PgConnection, account: i64, email: &st
     }
     let mut categories = HashMap::new();
     if !category_ids.is_empty() {
-        let category_rows = sqlx::query(&format!("SELECT {CATEGORY_COLS},ID_AKUNTRANSAKSI FROM CATEGORY WHERE ID=ANY($1)"))
-            .bind(category_ids.into_iter().collect::<Vec<_>>()).fetch_all(&mut *conn).await?;
+        let category_rows = sqlx::query(&format!("SELECT {CATEGORY_COLS},ID_AKUNTRANSAKSI FROM CATEGORY WHERE ID=ANY($1) AND archived_at IS NULL
+            AND id_akuntransaksi IN (SELECT ak.id FROM akunkeuangan ak JOIN users u ON u.id=ak.id_user
+            WHERE u.email=$2 AND u.ident_master IS NULL AND ak.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6)"))
+            .bind(category_ids.into_iter().collect::<Vec<_>>()).bind(email).fetch_all(&mut *conn).await?;
         let mut account_ids = HashSet::new();
         for row in &category_rows {
             if let Some(id) = row.try_get::<Option<i64>, _>(5)? { account_ids.insert(id); }
@@ -464,17 +469,22 @@ async fn converted_lifecycle(
     actor: Option<i64>,
     create: bool,
 ) -> Result<Lifecycle> {
-    ensure!(
-        !(create && input.ident_entity > 0),
-        "primary key supplied for create"
-    );
+    if (create && input.ident_entity > 0) || (!create && input.ident_entity <= 0) {
+        return Err(Rejected::Invalid.into());
+    }
     let mut lc = if input.ident_entity > 0 {
         lc_sql::lock_master(conn, table, input.ident_entity).await?;
+        if sqlx::query_scalar::<_,bool>(&format!("SELECT EXISTS(SELECT FROM {table} WHERE id=
+            (SELECT coalesce(ident_master,id) FROM {table} WHERE id=$1) AND ident_revisionstate=6)"))
+            .bind(input.ident_entity).fetch_one(&mut *conn).await? {
+            return Err(Rejected::Missing.into());
+        }
         load_lifecycle(conn, table, input.ident_entity).await?
     } else {
         Lifecycle::default()
     };
     lc.activation_type = match input.activation_id() {
+        Some(id) if !matches!(id, 1 | 2 | 4 | 5) => return Err(Rejected::Invalid.into()),
         Some(id) => {
             let name: String = sqlx::query_scalar(
                 "SELECT TYPENAME FROM ACTIVATIONTYPE WHERE IDENT_ACTIVATIONTYPE=$1",
@@ -484,7 +494,8 @@ async fn converted_lifecycle(
             .await?;
             Some((id, name))
         }
-        None => None,
+        None if create => Some((1, "Active".into())),
+        None => lc.activation_type.clone().or(Some((5, "Inactive".into()))),
     };
     lc.ident_activation_type = lc.activation_type.as_ref().map(|v| v.0).unwrap_or(0);
     lc.requested_activation_date = input.requested_activation_date.map(|v| v.to_string());
@@ -537,14 +548,25 @@ async fn user_fields(conn: &mut PgConnection, id: i64) -> Result<Fields> {
 }
 
 async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) -> Result<Value> {
-    let input = crate::lifecycle::LifecycleRequest::from_value(&req.lifecycle_entity)?;
+    let input = crate::lifecycle::LifecycleRequest::from_value(&req.lifecycle_entity).map_err(|_| Rejected::Invalid)?;
     let lc = converted_lifecycle(conn, "USERS", &input, req.actor_ident, create).await?;
+    if !create && lc.revision_state.as_ref().map(|v|v.0)==Some(6) {
+        return Err(Rejected::Missing.into());
+    }
+    let email = req.email.as_deref().filter(|v| !v.trim().is_empty()).ok_or(Rejected::Invalid)?;
+    let master = lc.ident_master.unwrap_or(input.ident_entity);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(email).execute(&mut *conn).await?;
+    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM users WHERE email=$1 AND ident_master IS NULL AND id<>$2)")
+        .bind(email).bind(master).fetch_one(&mut *conn).await? {
+        return Err(Rejected::Conflict.into());
+    }
     let creates_revision = !create
         && lc.ident_master.is_none()
         && !(lc.activation_type.as_ref().map(|v| v.0) == Some(5)
             && lc_sql::has_future(conn, "USERS", input.ident_entity).await?);
     let (salt, pwd, password) = if create {
-        let password = req.password.as_deref().context("null password")?;
+        let password = req.password.as_deref().filter(|v| !v.trim().is_empty()).ok_or(Rejected::Invalid)?;
         let salt = crate::auth::new_password_salt();
         let hash = crate::auth::hash_password_sha256(&salt, password);
         (
@@ -624,12 +646,15 @@ async fn save_account(
     email: &str,
     create: bool,
 ) -> Result<Value> {
-    let input = crate::lifecycle::LifecycleRequest::from_value(&req.lifecycle_entity)?;
+    let input = crate::lifecycle::LifecycleRequest::from_value(&req.lifecycle_entity).map_err(|_| Rejected::Invalid)?;
     let lc = converted_lifecycle(conn, "AKUNKEUANGAN", &input, req.actor_ident, create).await?;
+    if !create {
+        finance::lock_account(conn, input.ident_entity, req.actor_ident.ok_or(Rejected::Invalid)?).await?;
+    }
     let number = if create {
-        Some(crate::util::create_account_number(req.account_type).map_err(|e| anyhow!(e))?)
+        Some(crate::util::create_account_number(req.account_type).map_err(|_| Rejected::Invalid)?)
     } else {
-        sqlx::query_scalar("SELECT ACCOUNT_NUMBER FROM AKUNKEUANGAN WHERE ID=$1")
+        sqlx::query_scalar("SELECT ACCOUNT_NUMBER FROM AKUNKEUANGAN WHERE ID=$1 AND ident_revisionstate IS DISTINCT FROM 6")
             .bind(input.ident_entity)
             .fetch_one(&mut *conn)
             .await?
@@ -641,18 +666,24 @@ async fn save_account(
         match req.actor_ident {
             Some(id) => Some(id),
             None if !email.is_empty() => sqlx::query_scalar(
-                "SELECT ID FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL ORDER BY ID LIMIT 1",
+                "SELECT ID FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 ORDER BY ID LIMIT 1",
             )
             .bind(email)
             .fetch_optional(&mut *conn)
             .await?,
             None => None,
         };
+    let owner = actor.ok_or(Rejected::Missing)?;
+    sqlx::query("SELECT id FROM users WHERE id=$1 AND ident_master IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 FOR SHARE")
+        .bind(owner).fetch_optional(&mut *conn).await?.ok_or(Rejected::Missing)?;
     let fields = vec![
         ("NAME", req.name.clone()),
         ("DESCRIPTION", req.description.clone()),
         ("ID_USER", actor.map(|v| v.to_string())),
-        ("SALDO", Some("0".into())),
+        ("SALDO", if create { Some("0".into()) } else {
+            sqlx::query_scalar("SELECT saldo::text FROM akunkeuangan WHERE id=$1")
+                .bind(input.ident_entity).fetch_one(&mut *conn).await?
+        }),
         ("ACCOUNT_NUMBER", number),
         ("CREATEDDATE", None),
         ("UPDATEDDATE", None),
@@ -878,6 +909,46 @@ async fn save_transaksi(
 }
 
 impl Repository for PostgresRepo {
+    fn session_active<'a>(&'a self, email: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            Ok(sqlx::query_scalar("SELECT count(*)=1 AND bool_and(ident_activationtype=1 AND ident_revisionstate=1) IS TRUE
+                FROM users WHERE email=$1 AND ident_master IS NULL")
+                .bind(email).fetch_one(&self.pool).await?)
+        })
+    }
+    fn finance_change<'a>(&'a self, email: &'a str, change: Change) -> BoxFut<'a, Value> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            let result = finance::apply(&mut tx, email, change).await?;
+            tx.commit().await?;
+            Ok(result)
+        })
+    }
+    fn remove_user<'a>(&'a self, email: &'a str, id: i64) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            super::postgres_security::require_function(&mut tx, email, "UserAccount", 4).await?;
+            let Some(row) = sqlx::query("SELECT email,ident_master,ident_revisionstate,
+                revision_effective_from IS NULL AND revision_effective_to IS NULL
+                FROM users WHERE id=$1 FOR UPDATE").bind(id).fetch_optional(&mut *tx).await?
+                else { return Ok(false) };
+            if row.try_get::<Option<i64>,_>(2)? == Some(6) { return Ok(false); }
+            if row.try_get::<Option<i64>,_>(1)?.is_some() {
+                if !row.try_get::<bool,_>(3)? || row.try_get::<Option<i64>,_>(2)? != Some(1) {
+                    return Err(Rejected::Conflict.into());
+                }
+            } else if text(&row,0)?.as_deref() == Some(email) || sqlx::query_scalar::<_,bool>(
+                "SELECT EXISTS(SELECT FROM akunkeuangan WHERE id_user=$1 AND ident_master IS NULL AND ident_revisionstate IS DISTINCT FROM 6)")
+                .bind(id).fetch_one(&mut *tx).await? {
+                return Err(Rejected::Conflict.into());
+            }
+            sqlx::query("UPDATE users SET ident_revisionstate=6,ident_activationtype=2,lastupdatetime=LOCALTIMESTAMP,
+                ident_lastupdateuser=(SELECT id FROM users WHERE email=$2 AND ident_master IS NULL) WHERE id=$1")
+                .bind(id).bind(email).execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(true)
+        })
+    }
     fn fetch_all_user_models(&self) -> BoxFut<'_, Vec<Value>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await?;
@@ -916,7 +987,7 @@ impl Repository for PostgresRepo {
     fn resolve_actor_ident<'a>(&'a self, email: &'a str) -> BoxFut<'a, Option<i64>> {
         Box::pin(async move {
             Ok(sqlx::query_scalar(
-                "SELECT ID FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL ORDER BY ID LIMIT 1",
+                "SELECT ID FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 ORDER BY ID LIMIT 1",
             )
             .bind(email)
             .fetch_optional(&self.pool)
@@ -942,7 +1013,7 @@ impl Repository for PostgresRepo {
         password: &'a str,
     ) -> BoxFut<'a, bool> {
         Box::pin(async move {
-            let stored: Option<Option<String>> = sqlx::query_scalar("SELECT PASSWORD FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL ORDER BY ID LIMIT 1")
+            let stored: Option<Option<String>> = sqlx::query_scalar("SELECT PASSWORD FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 ORDER BY ID LIMIT 1")
                 .bind(email).fetch_optional(&self.pool).await?;
             Ok(stored
                 .flatten()
@@ -953,7 +1024,7 @@ impl Repository for PostgresRepo {
     fn authenticate_user_v2<'a>(&'a self, email: &'a str, password: &'a str) -> BoxFut<'a, bool> {
         Box::pin(async move {
             let rows = sqlx::query(
-                "SELECT PWD,SALT FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL LIMIT 2",
+                "SELECT PWD,SALT FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 LIMIT 2",
             )
             .bind(email)
             .fetch_all(&self.pool)
@@ -1016,6 +1087,9 @@ impl Repository for PostgresRepo {
             let mut tx = self.pool.begin().await?;
             lc_sql::lock_master(&mut tx, "USERS", id).await?;
             let lc = load_lifecycle(&mut tx, "USERS", id).await?;
+            if lc.ident_master.is_some() || lc.revision_state.as_ref().map(|v|v.0)==Some(6) {
+                return Err(Rejected::Missing.into());
+            }
             let mut fields = user_fields(&mut tx, id).await?;
             let creates_revision = lc.ident_master.is_none()
                 && !(lc.activation_type.as_ref().map(|v| v.0) == Some(5)
@@ -1058,7 +1132,7 @@ impl Repository for PostgresRepo {
     fn fetch_akun_keuangan_by_email<'a>(&'a self, email: &'a str) -> BoxFut<'a, Vec<Value>> {
         Box::pin(async move {
             sqlx::query(&format!("SELECT {AKUN_COLS},{LC_COLS} FROM AKUNKEUANGAN ak WHERE ak.ID_USER IN \
-                (SELECT u.ID FROM USERS u WHERE u.EMAIL=$1) AND ak.IDENT_MASTER IS NULL ORDER BY ak.ID"))
+                (SELECT u.ID FROM USERS u WHERE u.EMAIL=$1 AND u.ident_master IS NULL) AND ak.IDENT_MASTER IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 ORDER BY ak.ID"))
                 .bind(email).fetch_all(&self.pool).await?.iter().map(|row| akun_from_row(row,true)).collect()
         })
     }
@@ -1088,8 +1162,8 @@ impl Repository for PostgresRepo {
     fn fetch_categories<'a>(&'a self, id_akun: i64, email: &'a str) -> BoxFut<'a, Vec<Value>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await?;
-            let rows = sqlx::query(&format!("SELECT {CATEGORY_COLS} FROM CATEGORY c WHERE c.ID_AKUNTRANSAKSI=$1 \
-                AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND ak.ID=$1 AND u.EMAIL=$2) ORDER BY c.CREATEDDATE DESC"))
+            let rows = sqlx::query(&format!("SELECT {CATEGORY_COLS} FROM CATEGORY c WHERE c.archived_at IS NULL AND c.ID_AKUNTRANSAKSI=$1 \
+                AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND u.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND ak.ID=$1 AND u.EMAIL=$2) ORDER BY c.CREATEDDATE DESC"))
                 .bind(id_akun).bind(email).fetch_all(&mut *conn).await?;
             let account = if rows.is_empty() {
                 None
@@ -1109,8 +1183,8 @@ impl Repository for PostgresRepo {
     ) -> BoxFut<'a, Option<Value>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await?;
-            let Some(row) = sqlx::query(&format!("SELECT {CATEGORY_COLS} FROM CATEGORY c WHERE c.ID=$1 AND c.ID_AKUNTRANSAKSI=$2 \
-                AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND ak.ID=$2 AND u.EMAIL=$3)"))
+            let Some(row) = sqlx::query(&format!("SELECT {CATEGORY_COLS} FROM CATEGORY c WHERE c.archived_at IS NULL AND c.ID=$1 AND c.ID_AKUNTRANSAKSI=$2 \
+                AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND u.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND ak.ID=$2 AND u.EMAIL=$3)"))
                 .bind(id_c).bind(id_akun).bind(email).fetch_optional(&mut *conn).await? else { return Ok(None); };
             Ok(Some(category_from_row(
                 &row,
@@ -1162,12 +1236,19 @@ impl Repository for PostgresRepo {
     ) -> BoxFut<'a, Option<Value>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await?;
-            let Some(row) = sqlx::query(&format!("SELECT {TK_COLS} FROM TRANSAKSIKEUANGAN tk WHERE tk.ID=$1 AND tk.ID_AKUNTRANSAKSI=$2 \
-                AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND ak.IDENT_MASTER IS NULL AND ak.ID=$2 AND u.EMAIL=$3)"))
+            let Some(row) = sqlx::query(&format!("SELECT {TK_COLS} FROM TRANSAKSIKEUANGAN tk WHERE tk.archived_at IS NULL AND tk.ID=$1 AND tk.ID_AKUNTRANSAKSI=$2 \
+                AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND u.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND ak.IDENT_MASTER IS NULL AND ak.ID=$2 AND u.EMAIL=$3)"))
                 .bind(id_tk).bind(id_akun).bind(email).fetch_optional(&mut *conn).await? else { return Ok(None); };
             Ok(Some(transaksi_from_row(
                 &row,
-                transaksi_category(&mut conn, id_tk).await?,
+                match sqlx::query_scalar::<_,i64>("SELECT c.id FROM transaksikeuangan t JOIN category c ON c.id=t.category_id
+                    JOIN akunkeuangan a ON a.id=c.id_akuntransaksi JOIN users u ON u.id=a.id_user
+                    WHERE t.id=$1 AND u.email=$2 AND u.ident_master IS NULL AND a.ident_master IS NULL
+                    AND a.ident_revisionstate IS DISTINCT FROM 6 AND c.archived_at IS NULL")
+                    .bind(id_tk).bind(email).fetch_optional(&mut *conn).await? {
+                    Some(id) => load_category_value(&mut conn, id).await?,
+                    None => None,
+                },
             )?))
         })
     }
@@ -1189,7 +1270,7 @@ impl Repository for PostgresRepo {
     }
     fn fetch_transaksi_not_in_settlement_engine(&self) -> BoxFut<'_, Vec<Value>> {
         Box::pin(async move {
-            let ids: Vec<i64> = sqlx::query_scalar("SELECT ID FROM TRANSAKSIKEUANGAN WHERE INTERNALREFERENCE IS NOT NULL AND INTERNALREFERENCE NOT IN (SELECT INSTRUCTIONREFERENCE FROM CSV_SETTLEMENTINSTRUCTION_AKUNKEUANGAN)")
+            let ids: Vec<i64> = sqlx::query_scalar("SELECT ID FROM TRANSAKSIKEUANGAN WHERE archived_at IS NULL AND INTERNALREFERENCE IS NOT NULL AND NOT EXISTS (SELECT FROM CSV_SETTLEMENTINSTRUCTION_AKUNKEUANGAN s WHERE s.INSTRUCTIONREFERENCE=TRANSAKSIKEUANGAN.INTERNALREFERENCE)")
                 .fetch_all(&self.pool).await?;
             Ok(ids.into_iter().map(|id| json!({"id":id})).collect())
         })
