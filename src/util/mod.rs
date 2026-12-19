@@ -14,23 +14,17 @@ use rand::Rng;
 ///
 /// Override hanya bila deployment baru memang memakai zona lain:
 /// `APP_UTC_OFFSET_MINUTES=420` (UTC+7).
-pub fn app_now() -> chrono::NaiveDateTime {
-    match std::env::var("APP_UTC_OFFSET_MINUTES")
-        .ok()
-        .and_then(|v| v.parse::<i32>().ok())
-    {
-        Some(min) => {
-            let off = chrono::FixedOffset::east_opt(min * 60)
-                .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
-            chrono::Utc::now().with_timezone(&off).naive_local()
-        }
-        None => chrono::Utc::now().naive_utc(),
-    }
+pub fn app_now() -> jiff::civil::DateTime {
+    let minutes = std::env::var("APP_UTC_OFFSET_MINUTES").ok()
+        .and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+    let offset = jiff::tz::Offset::from_seconds(minutes.saturating_mul(60))
+        .unwrap_or(jiff::tz::Offset::UTC);
+    offset.to_datetime(jiff::Timestamp::now())
 }
 
 /// `app_now()` diformat seperti nilai kolom DATE/TIMESTAMP Oracle (microsecond).
 pub fn app_now_string() -> String {
-    app_now().format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+    app_now().strftime("%Y-%m-%d %H:%M:%S%.6f").to_string()
 }
 
 /// AccountIdentifierGenerator — meniru service/akunkeuangan/AccountIdentifierGenerator.java
@@ -89,8 +83,8 @@ fn num_bigint_or_string_mod97(digits: &str) -> Result<u64, String> {
 /// TransaksiKeuanganPO.generateInternalReference()
 /// Java: "STMT" + yyMMddHHmmss + "_" + 8-char UUID-upper + "_" + 8-char RandomStringUtils(upper)
 /// = 4 + 12 + 1 + 8 + 1 + 8 = 34 karakter
-pub fn generate_internal_reference(now_local: chrono::NaiveDateTime) -> String {
-    let timestamp = now_local.format("%y%m%d%H%M%S").to_string();
+pub fn generate_internal_reference(now_local: jiff::civil::DateTime) -> String {
+    let timestamp = now_local.strftime("%y%m%d%H%M%S").to_string();
     let uuid8 = uuid::Uuid::new_v4()
         .simple()
         .to_string()

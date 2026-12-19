@@ -60,11 +60,11 @@ fn entity_identifier_setters_follow_json_order_and_negative_id_is_zero() {
 }
 
 #[test]
-fn jwt_optional_claims_expiry_and_not_before_match_jjwt() {
+fn jwt_requires_expiry_and_honors_not_before() {
     let key=jsonwebtoken::EncodingKey::from_secret(b"1234567890123456");
-    let now=chrono::Utc::now().timestamp();
+    let now=jiff::Timestamp::now().as_second();
     let signed=|value|jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS512),&value,&key).unwrap();
-    assert_eq!(auth::validate_token(&signed(json!({"sub":"admin1"})),&auth::SecurityKey::Test),Some("admin1".into()));
+    assert_eq!(auth::validate_token(&signed(json!({"sub":"admin1"})),&auth::SecurityKey::Test),None);
     assert!(auth::validate_token(&signed(json!({"sub":"admin1","exp":now-1})),&auth::SecurityKey::Test).is_none());
-    assert!(auth::validate_token(&signed(json!({"sub":"admin1","nbf":now+60})),&auth::SecurityKey::Test).is_none());
+    assert!(auth::validate_token(&signed(json!({"sub":"admin1","nbf":now+60,"exp":now+120})),&auth::SecurityKey::Test).is_none());
 }

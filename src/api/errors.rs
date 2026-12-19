@@ -22,9 +22,9 @@ use serde_json::json;
 /// {"timestamp":"yyyy-MM-dd'T'HH:mm:ss.SSSXXX","status":N,"error":"...","path":"..."}
 /// (field "message" tidak muncul kecuali server.error.include-message=always)
 pub fn whitelabel_error(status: StatusCode, path: &str) -> Response {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     // Spring default: ISO offset dengan millis, timezone JVM (di server lama UTC+00:00 terlihat di rekaman)
-    let timestamp = now.format("%Y-%m-%dT%H:%M:%S%.3f").to_string()
+    let timestamp = now.strftime("%Y-%m-%dT%H:%M:%S%.3f").to_string()
         + "+00:00"; // JVM default container: UTC (sesuai rekaman live)
     let body = json!({
         "timestamp": timestamp,

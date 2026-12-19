@@ -46,6 +46,15 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup override set 1.99.1
       - uses: Swatinem/rust-cache@v2
+      - name: Check RustSec advisories for the production build
+        run: |
+          tool="cargo-deny-0.22.3-x86_64-unknown-linux-musl"
+          archive="$RUNNER_TEMP/$tool.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$tool.tar.gz" -o "$archive"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$tool/cargo-deny"
+          PATH="$RUNNER_TEMP/$tool:$PATH" cargo deny --locked --target x86_64-unknown-linux-gnu check advisories
       - name: Validate release version
         run: sh scripts/publish-postgres-image.sh --check
       - name: Unit and contract tests

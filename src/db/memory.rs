@@ -463,7 +463,7 @@ impl Repository for MemoryRepo {
                 tk_req.nominal.as_ref().map(|d| d.to_string()).as_deref(),
                 Some(&now_local()),
                 None,
-                tk_req.transaction_date.map(|d| d.format("%Y-%m-%dT%H:%M:%S").to_string()).as_deref(),
+                tk_req.transaction_date.map(|d| d.strftime("%Y-%m-%dT%H:%M:%S").to_string()).as_deref(),
                 tk_req.externalreference.as_deref(),
                 Some(&internal_ref),
             );

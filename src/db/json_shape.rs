@@ -80,17 +80,16 @@ pub fn fmt_local_datetime(v: Option<&str>) -> Value {
     let Some(s) = v else { return Value::Null };
     // Sudah ISO (dari DB/seed) — normalisasi pemisah & presisi
     for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
-        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+        if let Ok(dt) = jiff::civil::DateTime::strptime(fmt, s) {
             return json!(fmt_iso_local(dt));
         }
     }
     json!(s)
 }
 
-fn fmt_iso_local(dt: chrono::NaiveDateTime) -> String {
-    use chrono::Timelike;
-    let base = dt.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let nanos = dt.nanosecond();
+fn fmt_iso_local(dt: jiff::civil::DateTime) -> String {
+    let base = dt.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+    let nanos = dt.subsec_nanosecond();
     if nanos == 0 {
         return base;
     }
@@ -110,12 +109,12 @@ fn fmt_iso_local(dt: chrono::NaiveDateTime) -> String {
 pub fn fmt_timestamp(v: Option<&str>) -> Value {
     let Some(s) = v else { return Value::Null };
     for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
-        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            return json!(dt.format("%Y-%m-%dT%H:%M:%S").to_string());
+        if let Ok(dt) = jiff::civil::DateTime::strptime(fmt, s) {
+            return json!(dt.strftime("%Y-%m-%dT%H:%M:%S").to_string());
         }
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return json!(dt.naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string());
+    if let Ok(dt) = s.parse::<jiff::Timestamp>() {
+        return json!(jiff::tz::Offset::UTC.to_datetime(dt).strftime("%Y-%m-%dT%H:%M:%S").to_string());
     }
     json!(s)
 }
@@ -133,8 +132,8 @@ pub fn fmt_timestamp(v: Option<&str>) -> Value {
 pub fn fmt_timestamp_default(v: Option<&str>) -> Value {
     let Some(s) = v else { return Value::Null };
     for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
-        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            return json!(format!("{}.{:03}+00:00", dt.format("%Y-%m-%dT%H:%M:%S"), dt.and_utc().timestamp_subsec_millis()));
+        if let Ok(dt) = jiff::civil::DateTime::strptime(fmt, s) {
+            return json!(format!("{}.{:03}+00:00", dt.strftime("%Y-%m-%dT%H:%M:%S"), dt.subsec_nanosecond()/1_000_000));
         }
     }
     Value::Null

@@ -21,6 +21,26 @@ pub struct PostgresRepo {
 }
 
 impl PostgresRepo {
+    async fn check_password(&self, email: &str, password: &str, v2: bool) -> Result<bool> {
+        let rows = sqlx::query("SELECT pwd,password,salt FROM users WHERE email=$1
+            AND ident_master IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 LIMIT 2")
+            .bind(email).fetch_all(&self.pool).await?;
+        let [row] = rows.as_slice() else { return Ok(false); };
+        let pwd = text(row,0)?;
+        if let Some(encoded) = pwd.as_ref().filter(|v| v.starts_with("$argon2id$")) {
+            return super::password::verify(password, encoded.clone()).await;
+        }
+        // Imported accounts retain legacy login until the password is changed.
+        if v2 {
+            Ok(match (pwd, text(row,2)?) {
+                (Some(hash),Some(salt)) => crate::auth::hash_password_sha256(&salt,password)==hash,
+                _ => false,
+            })
+        } else {
+            Ok(text(row,1)?.is_some_and(|hash| crate::auth::authenticate_user_sha1(password,&hash)))
+        }
+    }
+
     pub async fn from_env() -> Result<Self> {
         let native_url = std::env::var("DATABASE_URL")
             .ok()
@@ -567,33 +587,14 @@ async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) -> 
             && lc_sql::has_future(conn, "USERS", input.ident_entity).await?);
     let (salt, pwd, password) = if create {
         let password = req.password.as_deref().filter(|v| !v.trim().is_empty()).ok_or(Rejected::Invalid)?;
-        let salt = crate::auth::new_password_salt();
-        let hash = crate::auth::hash_password_sha256(&salt, password);
-        (
-            Some(salt),
-            Some(hash),
-            Some(crate::auth::hash_password_sha1(password)),
-        )
+        (None, Some(super::password::encode(password).await?), None)
+    } else if let Some(p) = req.password.as_deref().filter(|p| !p.is_empty()) {
+        if p.trim().is_empty() { return Err(Rejected::Invalid.into()); }
+        (None, Some(super::password::encode(p).await?), None)
     } else {
         let row = sqlx::query("SELECT SALT,PWD,PASSWORD FROM USERS WHERE ID=$1")
-            .bind(input.ident_entity)
-            .fetch_one(&mut *conn)
-            .await?;
-        let salt = text(&row, 0)?;
-        let hash = text(&row, 1)?;
-        match req.password.as_deref() {
-            Some(p) if !p.is_empty() => {
-                let salt = salt.context("null salt")?;
-                if hash.as_deref() == Some(&crate::auth::hash_password_sha256(&salt, p)) {
-                    (Some(salt), hash, text(&row,2)?)
-                } else {
-                    let salt = crate::auth::new_password_salt();
-                    let hash = crate::auth::hash_password_sha256(&salt, p);
-                    (Some(salt), Some(hash), Some(crate::auth::hash_password_sha1(p)))
-                }
-            }
-            _ => (salt, hash, text(&row,2)?),
-        }
+            .bind(input.ident_entity).fetch_one(&mut *conn).await?;
+        (text(&row,0)?, text(&row,1)?, text(&row,2)?)
     };
     let created_date=if create { None } else {
         sqlx::query_scalar::<_,Option<String>>("SELECT createddate::text FROM users WHERE id=$1")
@@ -754,23 +755,23 @@ fn request_category_json(value: &Option<Value>) -> Result<Option<Value>> {
                 cat.category_type.as_ref().map(|v| v.to_string()).as_deref(),
                 request_account_json(&cat.akun_keuangan),
                 cat.created_date
-                    .map(|v| v.format("%Y-%m-%d %H:%M:%S%.9f").to_string())
+                    .map(|v| v.strftime("%Y-%m-%d %H:%M:%S%.9f").to_string())
                     .as_deref(),
                 cat.updated_date
-                    .map(|v| v.format("%Y-%m-%d %H:%M:%S%.9f").to_string())
+                    .map(|v| v.strftime("%Y-%m-%d %H:%M:%S%.9f").to_string())
                     .as_deref(),
             ))
         })
         .transpose()
 }
-fn timestamp_to_sql(value: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
+fn timestamp_to_sql(value: Option<jiff::Timestamp>) -> Option<String> {
     value.map(|v| {
         let offset = std::env::var("APP_UTC_OFFSET_MINUTES")
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0);
-        (v.naive_utc() + chrono::Duration::minutes(offset))
-            .format("%Y-%m-%d %H:%M:%S%.9f")
+        (jiff::tz::Offset::UTC.to_datetime(v) + jiff::SignedDuration::from_mins(offset.clamp(-1439,1439)))
+            .strftime("%Y-%m-%d %H:%M:%S%.9f")
             .to_string()
     })
 }
@@ -1012,34 +1013,10 @@ impl Repository for PostgresRepo {
         email: &'a str,
         password: &'a str,
     ) -> BoxFut<'a, bool> {
-        Box::pin(async move {
-            let stored: Option<Option<String>> = sqlx::query_scalar("SELECT PASSWORD FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 ORDER BY ID LIMIT 1")
-                .bind(email).fetch_optional(&self.pool).await?;
-            Ok(stored
-                .flatten()
-                .map(|hash| crate::auth::authenticate_user_sha1(password, &hash))
-                .unwrap_or(false))
-        })
+        Box::pin(self.check_password(email, password, false))
     }
     fn authenticate_user_v2<'a>(&'a self, email: &'a str, password: &'a str) -> BoxFut<'a, bool> {
-        Box::pin(async move {
-            let rows = sqlx::query(
-                "SELECT PWD,SALT FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 LIMIT 2",
-            )
-            .bind(email)
-            .fetch_all(&self.pool)
-            .await?;
-            ensure!(rows.len() <= 1, "useraccount.toomanyaccounts.found");
-            let Some(row) = rows.first() else {
-                return Ok(false);
-            };
-            Ok(match (text(row, 0)?, text(row, 1)?) {
-                (Some(hash), Some(salt)) => {
-                    crate::auth::hash_password_sha256(&salt, password) == hash
-                }
-                _ => false,
-            })
-        })
+        Box::pin(self.check_password(email, password, true))
     }
     fn fetch_all_users(&self) -> BoxFut<'_, Vec<Value>> {
         Box::pin(async move {
@@ -1094,12 +1071,11 @@ impl Repository for PostgresRepo {
             let creates_revision = lc.ident_master.is_none()
                 && !(lc.activation_type.as_ref().map(|v| v.0) == Some(5)
                     && lc_sql::has_future(&mut tx, "USERS", id).await?);
-            let salt = crate::auth::new_password_salt();
+            let encoded = super::password::encode(new_password).await?;
             for (key, value) in &mut fields {
                 match *key {
-                    "PWD" => *value = Some(crate::auth::hash_password_sha256(&salt, new_password)),
-                    "SALT" => *value = Some(salt.clone()),
-                    "PASSWORD" => *value = Some(crate::auth::hash_password_sha1(new_password)),
+                    "PWD" => *value = Some(encoded.clone()),
+                    "SALT" | "PASSWORD" => *value = None,
                     _ => {}
                 }
             }

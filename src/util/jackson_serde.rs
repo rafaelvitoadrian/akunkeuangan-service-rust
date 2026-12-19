@@ -8,7 +8,7 @@
 //! - BigDecimal → angka JSON (bukan string), presisi tetap.
 //! - `id` + `ident` keduanya diekspos (duplikasi dari dua getter di PO Java).
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{Timestamp, civil::DateTime as NaiveDateTime};
 use serde::{
     de::{Deserializer, Error as DeError},
     ser::Serializer,
@@ -149,19 +149,19 @@ pub mod timestamp_json_format {
 
     const FMT: &str = "%Y-%m-%dT%H:%M:%S";
 
-    pub fn serialize<S: Serializer>(t: &Option<DateTime<Utc>>, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(t: &Option<Timestamp>, s: S) -> Result<S::Ok, S::Error> {
         match t {
             // Jackson menulis null secara eksplisit untuk field null
             None => s.serialize_none(),
-            Some(dt) => s.serialize_str(&dt.format(FMT).to_string()),
+            Some(dt) => s.serialize_str(&dt.strftime(FMT).to_string()),
         }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Timestamp>, D::Error> {
         match Value::deserialize(d)? {
             Value::Null => Ok(None),
             Value::String(s) if s.trim().is_empty()=>Ok(None),
-            Value::Number(n)=>n.as_i64().and_then(DateTime::from_timestamp_millis).map(Some)
+            Value::Number(n)=>n.as_i64().and_then(|v| Timestamp::from_millisecond(v).ok()).map(Some)
                 .ok_or_else(||D::Error::custom("invalid timestamp")),
             Value::String(s) => Ok(Some(
                 parse_flexible(&s).ok_or_else(|| D::Error::custom(format!("invalid timestamp: {}", s)))?,
@@ -173,17 +173,17 @@ pub mod timestamp_json_format {
 
 /// Jackson bisa menerima beberapa format tanggal; sistem lama umumnya mengirim
 /// "yyyy-MM-dd'T'HH:mm:ss" (tanpa fraction). Lenient juga menerima ISO 8601 lengkap.
-fn parse_flexible(s: &str) -> Option<DateTime<Utc>> {
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Some(DateTime::from_naive_utc_and_offset(ndt, Utc));
+fn parse_flexible(s: &str) -> Option<Timestamp> {
+    if let Ok(ndt) = NaiveDateTime::strptime("%Y-%m-%dT%H:%M:%S", s) {
+        return jiff::tz::Offset::UTC.to_timestamp(ndt).ok();
     }
     // ISO 8601 dengan offset / fraction
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc));
+    if let Ok(dt) = s.parse::<Timestamp>() {
+        return Some(dt);
     }
     // Timestamp epoch millis (Jackson WRITE_DATES_AS_TIMESTAMPS)
     if let Ok(millis) = s.parse::<i64>() {
-        return Some(DateTime::from_timestamp_millis(millis)?);
+        return Some(Timestamp::from_millisecond(millis).ok()?);
     }
     None
 }
@@ -196,14 +196,14 @@ fn parse_flexible(s: &str) -> Option<DateTime<Utc>> {
 pub mod timestamp_epoch_millis {
     use super::*;
 
-    pub fn serialize<S: Serializer>(t: &Option<DateTime<Utc>>, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(t: &Option<Timestamp>, s: S) -> Result<S::Ok, S::Error> {
         match t {
             None => s.serialize_none(),
-            Some(dt) => s.serialize_i64(dt.timestamp_millis()),
+            Some(dt) => s.serialize_i64(dt.as_millisecond()),
         }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Timestamp>, D::Error> {
         match Value::deserialize(d)? {
             Value::Null => Ok(None),
             Value::Number(n) => {
@@ -211,7 +211,7 @@ pub mod timestamp_epoch_millis {
                     .as_i64()
                     .or_else(|| n.as_f64().map(|f| f as i64))
                     .ok_or_else(|| D::Error::custom("invalid epoch millis"))?;
-                Ok(DateTime::from_timestamp_millis(millis))
+                Ok(Timestamp::from_millisecond(millis).ok())
             }
             Value::String(s) => parse_flexible(&s)
                 .map(Some)
@@ -227,14 +227,14 @@ pub mod timestamp_epoch_millis {
 
 pub mod localdatetime_space_format {
     use super::*;
-    use chrono::NaiveDateTime;
+    use jiff::civil::DateTime as NaiveDateTime;
 
     const FMT: &str = "%Y-%m-%d %H:%M:%S";
 
     pub fn serialize<S: Serializer>(t: &Option<NaiveDateTime>, s: S) -> Result<S::Ok, S::Error> {
         match t {
             None => s.serialize_none(),
-            Some(dt) => s.serialize_str(&dt.format(FMT).to_string()),
+            Some(dt) => s.serialize_str(&dt.strftime(FMT).to_string()),
         }
     }
 
@@ -242,9 +242,9 @@ pub mod localdatetime_space_format {
         let opt: Option<String> = Option::deserialize(d)?;
         match opt {
             None => Ok(None),
-            Some(s) => NaiveDateTime::parse_from_str(&s, FMT)
+            Some(s) => NaiveDateTime::strptime(FMT, &s)
                 .map(Some)
-                .or_else(|_| DateTime::parse_from_rfc3339(&s).map(|dt| Some(dt.naive_utc())))
+                .or_else(|_| s.parse::<Timestamp>().map(|dt| Some(jiff::tz::Offset::UTC.to_datetime(dt))))
                 .map_err(|_| D::Error::custom(format!("invalid datetime: {}", s))),
         }
     }
@@ -303,14 +303,14 @@ mod tests {
 
     #[test]
     fn timestamp_format_matches_jackson() {
-        let dt = DateTime::from_timestamp_millis(0).unwrap();
+        let dt = Timestamp::from_millisecond(0).unwrap();
         let s = serde_json::to_string(&Wrapper { t: Some(dt) }).unwrap();
         assert_eq!(s, r#"{"t":"1970-01-01T00:00:00"}"#);
     }
 
     #[test]
     fn epoch_millis_number() {
-        let dt = DateTime::from_timestamp_millis(1729160000000).unwrap();
+        let dt = Timestamp::from_millisecond(1729160000000).unwrap();
         let s = serde_json::to_string(&Wrapper2 { t: Some(dt) }).unwrap();
         assert_eq!(s, r#"{"t":1729160000000}"#);
     }
@@ -327,12 +327,12 @@ mod tests {
     #[derive(Serialize)]
     struct Wrapper {
         #[serde(with = "timestamp_json_format")]
-        t: Option<DateTime<Utc>>,
+        t: Option<Timestamp>,
     }
     #[derive(Serialize)]
     struct Wrapper2 {
         #[serde(with = "timestamp_epoch_millis")]
-        t: Option<DateTime<Utc>>,
+        t: Option<Timestamp>,
     }
     #[derive(Serialize)]
     struct Wrapper3 {

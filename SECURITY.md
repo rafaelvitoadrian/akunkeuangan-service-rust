@@ -9,10 +9,11 @@ Do not include production credentials, financial records, password hashes,
 access tokens or database dumps in public issues or merge requests.
 
 The PostgreSQL service keeps the legacy user response keys `password`,
-`pwdHash` and `salt` with null values. Both legacy password formats remain
-in the database for compatibility. Use HTTPS and send login fields via a
-form body to keep credentials out of URL logs. Configure rate limiting at
-the gateway and allow only trusted frontend origins. JWT keys rotate at
+`pwdHash` and `salt` with null values. New passwords use Argon2id for both login routes.
+Existing legacy credentials remain readable until a password change.
+Historical revisions may retain earlier hashes. Do not roll back to
+a binary without Argon2id support after setting new passwords. Use HTTPS and send login fields via a
+form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
 startup, so run one replica and sign in again after each deployment.
 Password changes alone do not immediately expire existing JWTs. Deactivated
 and deleted users lose access on their next authenticated request.

@@ -47,6 +47,9 @@ pub async fn login(
     };
 
     // UserService.authenticateUser — SHA-1 hex di kolom `password`
+    if !super::login_limit::allow(email) {
+        return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
+    }
     let authenticated = match state
         .repo
         .authenticate_user_by_email(email, password)
@@ -66,7 +69,7 @@ pub async fn login(
     // Never include login query parameters in a signed, readable token.
     let issuer = base_uri(&headers);
     let audience = format!("{}{}", base_uri(&headers), original.0.path());
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
 
     match crate::auth::generate_token(email, &issuer, &audience, &state.security_key, now) {
         Ok(token) => {
@@ -110,6 +113,9 @@ pub async fn loginv2(
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/loginv2");
     };
 
+    if !super::login_limit::allow(email) {
+        return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
+    }
     let authenticated = match state.repo.authenticate_user_v2(email, password).await {
         Ok(value)=>value,
         Err(e) => {
@@ -125,7 +131,7 @@ pub async fn loginv2(
 
     let issuer = base_uri(&headers);
     let audience = format!("{}{}", base_uri(&headers), original.0.path());
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
 
     match crate::auth::generate_token(email, &issuer, &audience, &state.security_key, now) {
         Ok(token) => {
@@ -608,7 +614,7 @@ pub async fn admin(State(state): State<S>, Extension(actor): Extension<AuthUser>
     if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
         return super::security::failure(e, "/admin");
     }
-    Json(json!({"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,false),
+    Json(json!({"timestamp":jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3f+00:00").to_string(),
         "status":200,"error":null,"path":"/admin"})).into_response()
 }
 

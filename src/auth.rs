@@ -88,10 +88,9 @@ pub fn validate_token(token: &str, key: &SecurityKey) -> Option<String> {
     // Filter lama hanya mem-parse dan mengambil `sub`; aud/iss tidak divalidasi.
     validation.validate_aud = false;
     validation.validate_exp = true;
-    validation.required_spec_claims.clear(); // jjwt 0.9 tidak mewajibkan claim tertentu
+    validation.set_required_spec_claims(&["sub", "exp"]);
     validation.leeway = 0;
     validation.validate_nbf = true;
-    validation.algorithms = vec![jsonwebtoken::Algorithm::HS256, jsonwebtoken::Algorithm::HS384, jsonwebtoken::Algorithm::HS512];
     let claims = jsonwebtoken::decode::<serde_json::Value>(token, &decoding, &validation).ok()?;
     claims.claims.get("sub")?.as_str().map(str::to_string)
 }
@@ -159,7 +158,7 @@ mod tests {
     #[test]
     fn token_roundtrip_static_key() {
         let key = SecurityKey::Test;
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let tok = generate_token("a@b.c", "http://x", "http://x/y", &key, now).unwrap();
         let sub = validate_token(&tok, &key);
         assert_eq!(sub, Some("a@b.c".to_string()));
@@ -175,7 +174,7 @@ mod tests {
 
     #[test]
     fn token_rejected_with_different_key() {
-        let tok = generate_token("a@b.c", "http://x", "http://x/y", &SecurityKey::Test, chrono::Utc::now().timestamp())
+        let tok = generate_token("a@b.c", "http://x", "http://x/y", &SecurityKey::Test, jiff::Timestamp::now().as_second())
             .unwrap();
         // Key random per-boot: token dari instance lain harus ditolak
         assert!(validate_token(&tok, &SecurityKey::new(false)).is_none());

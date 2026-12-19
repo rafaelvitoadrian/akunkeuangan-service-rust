@@ -96,7 +96,7 @@ impl Harness {
             "http://localhost:9090",
             "http://localhost:9090/api/v1/user/login",
             &self.key,
-            chrono::Utc::now().timestamp(),
+            jiff::Timestamp::now().as_second(),
         )
         .unwrap()
     }

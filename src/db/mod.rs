@@ -13,6 +13,8 @@ pub mod finance;
 #[cfg(feature = "postgres")]
 pub mod postgres_impl;
 #[cfg(feature = "postgres")]
+mod password;
+#[cfg(feature = "postgres")]
 mod postgres_lifecycle;
 #[cfg(feature = "postgres")]
 mod postgres_security;

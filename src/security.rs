@@ -83,7 +83,7 @@ pub struct ProfileRequest {
     pub user_roles: Vec<RoleRequest>,
     pub user_account: Option<UserRef>,
     #[serde(default, deserialize_with = "optional_date")]
-    pub deactivation_date: Option<chrono::NaiveDate>,
+    pub deactivation_date: Option<jiff::civil::Date>,
 }
 fn null_sequence<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
@@ -92,11 +92,11 @@ fn null_sequence<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 fn optional_date<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> Result<Option<chrono::NaiveDate>, D::Error> {
+) -> Result<Option<jiff::civil::Date>, D::Error> {
     match Option::<String>::deserialize(d)? {
         None => Ok(None),
         Some(s) if s.trim().is_empty() => Ok(None),
-        Some(s) => chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+        Some(s) => jiff::civil::Date::strptime("%Y-%m-%d", &s)
             .map(Some)
             .map_err(serde::de::Error::custom),
     }

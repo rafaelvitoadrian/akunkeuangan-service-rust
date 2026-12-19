@@ -1,6 +1,6 @@
 //! Request lifecycle fields used by the Java converter. Read-only metadata in
 //! the request never overrides the persisted master/revision chain.
-use chrono::NaiveDate;
+use jiff::civil::Date as NaiveDate;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

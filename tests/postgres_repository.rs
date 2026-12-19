@@ -468,6 +468,12 @@ async fn postgres_lifecycle_relations_precision_passwords_and_rollback() {
         .await
         .unwrap());
     assert!(repo.delete_user(owner).await.is_err());
+    let (encoded, legacy, salt): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT pwd,password,salt FROM users WHERE id=$1")
+            .bind(owner).fetch_one(&pool).await.unwrap();
+    assert!(encoded.starts_with("$argon2id$"));
+    assert!(legacy.is_none() && salt.is_none());
+    assert!(!repo.authenticate_user_v2("owner@example.test", "initial").await.unwrap());
     // Pending Ready revisions can be soft-deleted, effective revisions cannot.
     sqlx::query(
         "UPDATE users SET revision_effective_from=NULL,revision_effective_to=NULL WHERE id=$1",
@@ -516,7 +522,7 @@ fn signed(email: &str) -> String {
         "http://localhost",
         "http://localhost/api/v1/user/loginv2",
         &auth::SecurityKey::Test,
-        chrono::Utc::now().timestamp(),
+        jiff::Timestamp::now().as_second(),
     )
     .unwrap()
 }
@@ -918,7 +924,7 @@ async fn individual_permission_profiles_are_owned_cloned_and_rolled_back_atomica
     let requested_profile = &mut req.permission_profiles.as_mut().unwrap()[0];
     requested_profile.name = Some("AKN/FINANCE_CUSTOM".into());
     requested_profile.deactivation_date =
-        Some(chrono::NaiveDate::from_ymd_opt(2030, 1, 2).unwrap());
+        Some(jiff::civil::Date::new(2030, 1, 2).unwrap());
     let updated = repo.update_user_model(req.clone()).await.unwrap();
     assert_ne!(
         updated["permissionProfiles"][0]["identPermissionProfile"],

@@ -501,15 +501,15 @@ fn request_category_json(value:&Option<Value>)->Result<Option<Value>> {
         let cat:CategoryRequest=serde_json::from_value(v.clone())?;
         Ok(json_shape::category_json(cat.id,cat.category_name.as_deref(),
             cat.category_type.as_ref().map(|v|v.to_string()).as_deref(),request_account_json(&cat.akun_keuangan),
-            cat.created_date.map(|v|v.format("%Y-%m-%d %H:%M:%S%.9f").to_string()).as_deref(),
-            cat.updated_date.map(|v|v.format("%Y-%m-%d %H:%M:%S%.9f").to_string()).as_deref()))
+            cat.created_date.map(|v|v.strftime("%Y-%m-%d %H:%M:%S%.9f").to_string()).as_deref(),
+            cat.updated_date.map(|v|v.strftime("%Y-%m-%d %H:%M:%S%.9f").to_string()).as_deref()))
     }).transpose()
 }
 
-fn timestamp_to_sql(value:Option<chrono::DateTime<chrono::Utc>>)->Option<String> {
+fn timestamp_to_sql(value:Option<jiff::Timestamp>)->Option<String> {
     value.map(|v| {
         let offset=std::env::var("APP_UTC_OFFSET_MINUTES").ok().and_then(|v|v.parse::<i64>().ok()).unwrap_or(0);
-        (v.naive_utc()+chrono::Duration::minutes(offset)).format("%Y-%m-%d %H:%M:%S%.9f").to_string()
+        (jiff::tz::Offset::UTC.to_datetime(v)+jiff::SignedDuration::from_mins(offset.clamp(-1439,1439))).strftime("%Y-%m-%d %H:%M:%S%.9f").to_string()
     })
 }
 

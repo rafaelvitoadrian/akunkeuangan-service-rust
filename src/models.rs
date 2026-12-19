@@ -10,7 +10,7 @@
 //! - CategoryPO/TransaksiKeuanganPO extends EntityObject → tanpa field lifecycle
 
 use crate::util::jackson_serde as js;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use jiff::{Timestamp, civil::{Date as NaiveDate, DateTime as NaiveDateTime}};
 use crate::util::jackson_serde::ExactDecimal as Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,9 +71,9 @@ pub struct UserPo {
     #[serde(deserialize_with = "js::optional_string")]
     pub salt: Option<String>,
     #[serde(default, with = "js::timestamp_json_format", rename = "createdDate")]
-    pub created_date: Option<DateTime<Utc>>,
+    pub created_date: Option<Timestamp>,
     #[serde(default, with = "js::timestamp_json_format", rename = "updatedDate")]
-    pub updated_date: Option<DateTime<Utc>>,
+    pub updated_date: Option<Timestamp>,
     #[serde(flatten)]
     pub lifecycle: LifecycleFields,
 }
@@ -103,9 +103,9 @@ pub struct AkunKeuanganPo {
     #[serde(default, deserialize_with = "js::optional_string")]
     pub account_number: Option<String>,
     #[serde(default, with = "js::timestamp_epoch_millis", rename = "createdDate")]
-    pub created_date: Option<DateTime<Utc>>,
+    pub created_date: Option<Timestamp>,
     #[serde(default, with = "js::timestamp_epoch_millis", rename = "updatedDate")]
-    pub updated_date: Option<DateTime<Utc>>,
+    pub updated_date: Option<Timestamp>,
     #[serde(flatten)]
     pub lifecycle: LifecycleFields,
 }
@@ -130,9 +130,9 @@ pub struct CategoryPo {
     #[serde(default, deserialize_with = "js::account_relation")]
     pub akun_keuangan: Option<Value>,
     #[serde(default, with = "js::timestamp_json_format", rename = "createdDate")]
-    pub created_date: Option<DateTime<Utc>>,
+    pub created_date: Option<Timestamp>,
     #[serde(default, with = "js::timestamp_json_format", rename = "updatedDate")]
-    pub updated_date: Option<DateTime<Utc>>,
+    pub updated_date: Option<Timestamp>,
 }
 
 /// TransaksiKeuanganPO response.
@@ -161,11 +161,11 @@ pub struct TransaksiKeuanganPo {
     #[serde(default, with = "js::exact_decimal")]
     pub nominal: Option<Decimal>,
     #[serde(default, with = "js::timestamp_json_format", rename = "createdDate")]
-    pub created_date: Option<DateTime<Utc>>,
+    pub created_date: Option<Timestamp>,
     #[serde(default, with = "js::timestamp_json_format", rename = "updatedDate")]
-    pub updated_date: Option<DateTime<Utc>>,
+    pub updated_date: Option<Timestamp>,
     #[serde(default, with = "js::timestamp_json_format", rename = "transactionDate")]
-    pub transaction_date: Option<DateTime<Utc>>,
+    pub transaction_date: Option<Timestamp>,
     #[serde(default, deserialize_with = "js::optional_string")]
     pub externalreference: Option<String>,
     #[serde(default, deserialize_with = "js::optional_string")]

@@ -23,6 +23,8 @@ pub async fn request_media(req: Request, next: Next) -> Response {
 pub async fn security_headers(req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
     for (name, value) in [
+        ("referrer-policy", "no-referrer"),
+        ("strict-transport-security", "max-age=31536000"),
         ("x-content-type-options", "nosniff"),
         ("x-xss-protection", "1; mode=block"),
         ("cache-control", "no-cache, no-store, max-age=0, must-revalidate"),
