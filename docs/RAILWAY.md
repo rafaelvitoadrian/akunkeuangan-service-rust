@@ -28,6 +28,7 @@ Deployment berjalan bergantian agar run lama tidak menimpa run baru.
 | `APP_LOG_FILE` | kosong, agar log masuk stdout/stderr |
 | `APP_UTC_OFFSET_MINUTES` | `420` (sesuai default aplikasi) |
 | `RUST_LOG` | `info` |
+| `JWT_SIGNING_KEY` | minimal 64 karakter acak; lihat "Sesi login dan replica" |
 | `CORS_ALLOWED_ORIGINS` | opsional: origin frontend, dipisahkan koma tanpa trailing slash |
 
 Gunakan URL private jika PostgreSQL berada di project dan environment yang sama.
@@ -107,9 +108,26 @@ Untuk rollback, gunakan deployment sebelumnya di Railway atau revert commit
 di GitHub kemudian jalankan pipeline. Backup database sebelum perubahan
 schema: rollback image tidak membatalkan migrasi database.
 
-JWT saat ini memakai signing key baru pada setiap startup: gunakan satu
-replica, dan pengguna perlu login lagi setelah redeploy/restart. Tinjau
-[SECURITY.md](../SECURITY.md) sebelum membuka API ke publik, termasuk DTO
+### Sesi login dan replica
+
+Tanpa `JWT_SIGNING_KEY`, kunci sesi dibuat baru pada setiap startup: gunakan
+satu replica, dan pengguna perlu login lagi setelah redeploy/restart. Agar sesi
+bertahan, buat kunci dengan perintah ini dan simpan hasilnya sebagai Variable di
+service API Railway (pilih **Seal** agar nilainya tidak bisa dibaca lagi):
+
+```sh
+openssl rand -hex 64
+```
+
+- Jangan memasukkannya ke Git atau chat. Pemegang kunci dapat membuat sesi palsu.
+- Pakai kunci berbeda untuk setiap environment.
+- Mengganti kunci mengeluarkan semua pengguna. Service menolak start bila kunci
+  kurang dari 64 karakter.
+- Setelah kunci terpasang, `numReplicas` di `railway.toml` boleh dinaikkan.
+  Setiap replica memakai maksimal 15 koneksi database dan menghitung batas
+  percobaan login sendiri-sendiri.
+
+Tinjau [SECURITY.md](../SECURITY.md) sebelum membuka API ke publik, termasuk DTO
 legacy yang mengandung field kredensial. File lokal pada container bersifat
 sementara; bila memakai upload file, konfigurasi Railway Volume dan
 `FILETRANSFER_TARGET_DIRECTORY` dengan direktori yang dapat ditulis UID

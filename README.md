@@ -91,7 +91,7 @@ tests. Public contract fixtures contain synthetic data preserving field
 structure; private runtime captures are excluded. Existing compatibility
 tests do not prove every possible client or external integration is identical.
 
-Legacy credential DTO fields and restart-dependent JWT behavior require
+Legacy credential DTO fields and the JWT signing key (`JWT_SIGNING_KEY`) require
 review before public exposure; see [SECURITY.md](SECURITY.md).
 
 Release steps: [docs/OPEN-SOURCE-RELEASE.md](docs/OPEN-SOURCE-RELEASE.md).

@@ -23,7 +23,7 @@ pub type DynRepo = Arc<dyn db::Repository>;
 
 pub struct AppState {
     pub repo: DynRepo,
-    /// JWT key — random per boot in the server. Fixtures inject a separate test key.
+    /// JWT key — JWT_SIGNING_KEY or random per boot in the server. Fixtures inject a separate test key.
     pub security_key: auth::SecurityKey,
 }
 

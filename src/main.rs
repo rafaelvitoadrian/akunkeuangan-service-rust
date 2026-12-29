@@ -33,11 +33,16 @@ async fn run() -> Result<()> {
     // Railway's PORT takes precedence over local SERVER_PORT.
     let port = akunkeuangan_service::config::server_port()?;
 
+    let security_key = auth::SecurityKey::from_setting(std::env::var("JWT_SIGNING_KEY").ok().as_deref())?;
+    if matches!(security_key, auth::SecurityKey::Random(_)) {
+        tracing::warn!("JWT_SIGNING_KEY is not set: sessions end at every restart and only one replica works");
+    }
+
     let repo: DynRepo = build_repo().await?;
 
     let state = Arc::new(AppState {
         repo,
-        security_key: auth::SecurityKey::new(false),
+        security_key,
     });
 
     let app = router(state);

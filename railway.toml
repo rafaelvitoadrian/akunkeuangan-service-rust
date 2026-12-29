@@ -8,5 +8,5 @@ healthcheckPath = "/health/ready"
 healthcheckTimeout = 300
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 3
-# JWT signing keys currently rotate on startup; keep a single replica.
+# Set JWT_SIGNING_KEY before raising this; see docs/RAILWAY.md.
 numReplicas = 1
