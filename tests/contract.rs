@@ -310,6 +310,8 @@ async fn akun_test_returns_username_with_xml_content_type() {
     let (status, headers, body) = h.get_auth("/api/v1/akunkeuangan/test").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, TEST_EMAIL);
+    // Tambahan untuk Tebby: ID tetap, walaupun email dipakai ulang orang lain.
+    assert_eq!(headers.get("x-user-id").unwrap(), "1");
     // RECORDED: Tomcat menambahkan charset UTF-8
     assert_eq!(
         headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
