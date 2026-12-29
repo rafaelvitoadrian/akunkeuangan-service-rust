@@ -350,6 +350,14 @@ async fn large_transaction_list_preserves_complete_legacy_response() {
         println!("transaction_page rows={count} {query} bytes={} elapsed_ms={}", page.len(), start.elapsed().as_millis());
         assert!(page.len() < 100_000, "a page must not carry the whole list");
     }
+    let start = std::time::Instant::now();
+    assert_eq!(repo.fetch_akun_keuangan_by_email("list@example.test").await.unwrap().len(), 2);
+    println!("account_balances rows={count} elapsed_ms={}", start.elapsed().as_millis());
+    let start = std::time::Instant::now();
+    let query = akunkeuangan_service::db::list_query::ListQuery::parse_report(&Default::default()).unwrap();
+    let report = repo.transaction_report(account_id, "list@example.test", &query).await.unwrap();
+    assert_eq!(report["count"], count);
+    println!("transaction_report rows={count} bytes={} elapsed_ms={}", report.to_string().len(), start.elapsed().as_millis());
     println!("transaction_http_gzip rows={count} wire_bytes={} elapsed_ms={}", compressed.len(), http_elapsed.as_millis());
     drop(decoded);
     drop(response);
@@ -788,6 +796,224 @@ async fn transaction_queries_match_the_complete_list_and_stay_private() {
     assert_eq!(body["pagination"]["total"], 2);
     let (_, body) = get("/api/v2/user?search=QUERY%40".into()).await;
     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap().as_array().unwrap().len(), 1);
+    pool.close().await;
+    db.finish().await;
+}
+
+/// The balance follows every change to an account's transactions, and settled
+/// legacy amounts that are already part of the stored balance count once.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn balances_follow_transactions_without_counting_settled_ones_twice() {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    let pool = db.pool().await;
+    let email = "balance@example.test";
+    repo.bootstrap_user(email, "isolated-secret").await.unwrap();
+    let owner = repo.resolve_actor_ident(email).await.unwrap().unwrap();
+    let mut ids = Vec::new();
+    for name in ["first", "second"] {
+        let created = repo.create_akun_keuangan(account(name, owner, 0, 1), email).await.unwrap();
+        assert_eq!(created["saldo"].to_string(), "0");
+        ids.push(created["id"].as_i64().unwrap());
+    }
+    let (first, second) = (ids[0], ids[1]);
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let token = signed(&repo, email).await;
+    let call = |method: &'static str, uri: String, body: Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let response = app.oneshot(Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) }).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+        }
+    };
+    let balances = || async {
+        let list = call("GET", "/api/v1/akunkeuangan?limit=1".into(), Value::Null).await;
+        let mut out = vec![list["summary"]["saldo"].to_string().parse::<f64>().unwrap()];
+        for id in [first, second] {
+            out.push(call("GET", format!("/api/v1/akunkeuangan/{id}"), Value::Null).await["saldo"].to_string().parse().unwrap());
+        }
+        out // total, first, second
+    };
+    let tk = "/api/v1/transaksikeuangan";
+    let body = |id: i64, account: i64, jenis: i64, nominal: f64| json!({"id": id, "name": "t", "idAkunKeuangan": account,
+        "jenis": jenis, "nominal": nominal, "transactionDate": "2026-12-01T08:00:00"});
+    call("POST", tk.into(), body(0, first, 1, 1000.5)).await;
+    let expense = call("POST", tk.into(), body(0, first, 2, 200.25)).await["id"].as_i64().unwrap();
+    assert_eq!(balances().await, [800.25, 800.25, 0.0]);
+    call("PUT", tk.into(), body(expense, first, 2, 300.0)).await;
+    assert_eq!(balances().await, [700.5, 700.5, 0.0]);
+    call("PUT", tk.into(), body(expense, second, 2, 300.0)).await;
+    assert_eq!(balances().await, [700.5, 1000.5, -300.0]);
+    call("DELETE", format!("{tk}/{expense}"), Value::Null).await;
+    assert_eq!(balances().await, [1000.5, 1000.5, 0.0]);
+
+    // Imported account: 5000 stored, of which one settled transaction is a part.
+    sqlx::query("UPDATE akunkeuangan SET saldo=5000 WHERE id=$1").bind(second).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO transaksikeuangan(id_akuntransaksi,jenis,nominal,internalreference) VALUES($1,1,5000,'SETTLED'),($1,1,70,'PENDING'),($1,NULL,9,NULL)")
+        .bind(second).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO csv_settlementinstruction_akunkeuangan VALUES('SETTLED')").execute(&pool).await.unwrap();
+    assert_eq!(balances().await, [6070.5, 1000.5, 5070.0]);
+
+    // Editing the account must not write the computed balance back.
+    let detail = call("GET", format!("/api/v1/akunkeuangan/{second}"), Value::Null).await;
+    let updated = call("PUT", "/api/v1/akunkeuangan".into(), json!({"name": "renamed", "saldo": 1, "lifecycleEntity": {
+        "identEntity": second, "identRevision": detail["identRevision"], "activationType": {"identActivationType": 1}}})).await;
+    assert_eq!(updated["saldo"], 5070);
+    let stored: String = sqlx::query_scalar("SELECT saldo::text FROM akunkeuangan WHERE id=$1").bind(second).fetch_one(&pool).await.unwrap();
+    assert_eq!(stored, "5000");
+    assert_eq!(balances().await, [6070.5, 1000.5, 5070.0]);
+    let category = call("POST", "/api/v1/category".into(), json!({"category_name": "c", "category_type": 1, "akunKeuangan": {"id": second}})).await;
+    assert!(category["id"].is_number());
+    let categories = call("GET", format!("/api/v1/category/lists?idAkun={second}"), Value::Null).await;
+    assert_eq!(categories["data"][0]["akunKeuangan"]["saldo"], 5070);
+    pool.close().await;
+    db.finish().await;
+}
+
+/// Recalculate each report from the complete list, as the mobile client does.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn transaction_reports_match_the_complete_list() {
+    use akunkeuangan_service::db::list_query::ListQuery;
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    let pool = db.pool().await;
+    let email = "report@example.test";
+    for user in [email, "stranger@example.test"] { repo.bootstrap_user(user, "isolated-secret").await.unwrap(); }
+    let owner = repo.resolve_actor_ident(email).await.unwrap().unwrap();
+    let account_id = repo.create_akun_keuangan(account("report", owner, 0, 1), email).await.unwrap()["id"].as_i64().unwrap();
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let empty: Value = repo.transaction_report(account_id, email, &ListQuery::parse_report(&Default::default()).unwrap()).await.unwrap();
+    assert_eq!((&empty["count"], &empty["buckets"], &empty["interval"], &empty["date_from"]), (&json!(0), &json!([]), &Value::Null, &Value::Null));
+    sqlx::query("INSERT INTO category(id,category_name,category_type,id_akuntransaksi,createddate,archived_at) VALUES
+        (1,'Kuliner',2,$1,now(),NULL),(2,'Gaji',1,$1,now(),NULL),(3,'Arsip',2,$1,now(),now()),(4,'Tanpa arah',NULL,$1,now(),NULL)")
+        .bind(account_id).execute(&pool).await.unwrap();
+    // 17-hour steps cover ten months and every hour; some rows are unusable.
+    sqlx::query("INSERT INTO transaksikeuangan(id,name,id_akuntransaksi,category_id,jenis,nominal,transaksi_date,archived_at)
+        SELECT n,'t',$1,NULLIF(n%5,0),CASE WHEN n%29=0 THEN 3 ELSE 1+n%2 END,CASE WHEN n%31=0 THEN NULL WHEN n%37=0 THEN -5 ELSE n%90+0.25 END,
+        CASE WHEN n%41=0 THEN NULL ELSE TIMESTAMP '2026-01-01 00:00:00'+n*INTERVAL '17 hours' END,CASE WHEN n%43=0 THEN now() END
+        FROM generate_series(1,430) n").bind(account_id).execute(&pool).await.unwrap();
+    let all = repo.fetch_transaksi_by_akun(account_id, email).await.unwrap();
+
+    struct Entry { day: Option<String>, amount: Decimal, direction: i64, category: Option<i64>, mismatch: bool }
+    let decimal = |v: &Value| v.to_string().parse::<Decimal>().ok();
+    let mut invalid = Vec::new();
+    let entries: Vec<Entry> = all.iter().filter_map(|row| {
+        let day = row["transactionDate"].as_str().map(|v| v[..10].to_string());
+        let (jenis, amount) = (row["jenis"].as_i64(), decimal(&row["nominal"]).filter(|v| !v.is_sign_negative()));
+        let (Some(jenis @ 1..=2), Some(amount)) = (jenis, amount) else { invalid.push(day); return None };
+        let kind = row["category"]["category_type"].as_i64();
+        Some(Entry { day, amount, direction: kind.unwrap_or(jenis), category: row["category"]["id"].as_i64(), mismatch: kind.is_some_and(|k| k != jenis) })
+    }).collect();
+    assert!(invalid.len() > 10 && entries.iter().any(|e| e.mismatch) && entries.iter().any(|e| e.day.is_none()));
+
+    for (from, to, jenis, category, interval) in [
+        (Some("2026-08-01"), Some("2026-08-31"), None, None, "day"),
+        (Some("2026-08-05"), Some("2026-08-05"), Some(2), None, "day"),
+        (Some("2026-07-01"), Some("2026-09-30"), None, None, "month"),
+        (Some("2026-06-01"), Some("2026-06-30"), Some(1), Some(2), "day"),
+        (Some("2010-01-01"), Some("2026-12-31"), None, None, "year"),
+        (Some("2026-05-10"), None, None, Some(1), "month"),
+        (None, None, None, None, "month"),
+    ] {
+        let mut uri = format!("/api/v1/transaksikeuangan/report?idAkun={account_id}");
+        for (name, value) in [("date_from", from.map(String::from)), ("date_to", to.map(String::from)),
+            ("jenis", jenis.map(|v: i64| v.to_string())), ("category_id", category.map(|v: i64| v.to_string()))] {
+            if let Some(value) = value { uri += &format!("&{name}={value}"); }
+        }
+        let fetch = |user: &'static str| {
+            let (app, uri, repo) = (app.clone(), uri.clone(), repo.clone());
+            async move {
+                let response = app.oneshot(Request::builder().uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", signed(&repo, user).await))
+                    .body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<Value>(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+            }
+        };
+        let body = fetch(email).await;
+        assert_eq!(body["IdAkun"], account_id);
+        let report = &body["data"];
+        let in_range = |day: &Option<String>| (from.is_none() && to.is_none())
+            || day.as_deref().is_some_and(|d| from.is_none_or(|f| d >= f) && to.is_none_or(|t| d <= t));
+        let selected = |e: &&Entry| jenis.is_none_or(|v| v == e.direction) && category.is_none_or(|v| e.category == Some(v));
+        let chosen: Vec<&Entry> = entries.iter().filter(selected).filter(|e| in_range(&e.day)).collect();
+        let total = |direction: i64| chosen.iter().filter(|e| e.direction == direction).map(|e| e.amount).sum::<Decimal>();
+        assert!(!chosen.is_empty(), "{uri}");
+        assert_eq!(report["count"], chosen.len(), "{uri}");
+        assert_eq!(decimal(&report["income"]).unwrap(), total(1), "{uri}");
+        assert_eq!(decimal(&report["expense"]).unwrap(), total(2), "{uri}");
+        assert_eq!(decimal(&report["net"]).unwrap(), total(1) - total(2), "{uri}");
+        assert_eq!(report["mismatched"], chosen.iter().filter(|e| e.mismatch).count(), "{uri}");
+        assert_eq!(report["undated"], chosen.iter().filter(|e| e.day.is_none()).count(), "{uri}");
+        if category.is_none() { assert_eq!(report["invalid"], invalid.iter().filter(|day| in_range(day)).count(), "{uri}"); }
+
+        // Three whole months before the month of date_from.
+        let averages = |start: &str, end: &str| {
+            let mut sums = BTreeMap::<(Option<i64>, i64), Decimal>::new();
+            for e in entries.iter().filter(selected).filter(|e| e.day.as_deref().is_some_and(|d| d >= start && d < end)) {
+                *sums.entry((e.category, e.direction)).or_default() += e.amount;
+            }
+            sums
+        };
+        let previous = match from {
+            Some("2026-08-01" | "2026-08-05") => Some(averages("2026-05-01", "2026-08-01")),
+            Some("2026-07-01") => Some(averages("2026-04-01", "2026-07-01")),
+            Some("2026-06-01") => Some(averages("2026-03-01", "2026-06-01")),
+            Some("2026-05-10") => Some(averages("2026-02-01", "2026-05-01")),
+            Some(_) => Some(BTreeMap::new()),
+            None => None, // Relative to the current month.
+        };
+        let third = |sum: Decimal| (sum / Decimal::from(3)).round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+        let mut groups = BTreeMap::<(Option<i64>, i64), (Decimal, i64)>::new();
+        for e in &chosen {
+            let group = groups.entry((e.category, e.direction)).or_default();
+            *group = (group.0 + e.amount, group.1 + 1);
+        }
+        let categories = report["categories"].as_array().unwrap();
+        assert_eq!(categories.len(), groups.len(), "{uri}");
+        for row in categories {
+            let key = (row["category_id"].as_i64(), row["category_type"].as_i64().unwrap());
+            assert_eq!((decimal(&row["amount"]).unwrap(), row["count"].as_i64().unwrap()), groups[&key], "{uri}");
+            assert_eq!(row["category_name"].is_null(), key.0.is_none());
+            if let Some(previous) = &previous {
+                assert_eq!(decimal(&row["previous_three_month_average"]).unwrap(), third(previous.get(&key).copied().unwrap_or_default()), "{uri}");
+            }
+        }
+        assert!(categories.windows(2).all(|w| decimal(&w[0]["amount"]) >= decimal(&w[1]["amount"])));
+        if let Some(previous) = &previous {
+            for (side, direction) in [("income", 1), ("expense", 2)] {
+                let sum = previous.iter().filter(|((_, d), _)| *d == direction).map(|(_, v)| *v).sum();
+                assert_eq!(decimal(&report["previous_three_month_average"][side]).unwrap(), third(sum), "{uri}");
+            }
+        }
+
+        assert_eq!(report["interval"], interval, "{uri}");
+        let width = match interval { "day" => 10, "month" => 7, _ => 4 };
+        let buckets = report["buckets"].as_array().unwrap();
+        assert!(buckets.windows(2).all(|w| w[0]["date"].as_str() < w[1]["date"].as_str()));
+        let mut counted = Decimal::ZERO;
+        for bucket in buckets {
+            let prefix = &bucket["date"].as_str().unwrap()[..width];
+            for (side, direction) in [("income", 1), ("expense", 2)] {
+                let sum: Decimal = chosen.iter().filter(|e| e.direction == direction && e.day.as_deref().is_some_and(|d| d.starts_with(prefix))).map(|e| e.amount).sum();
+                assert_eq!(decimal(&bucket[side]).unwrap(), sum, "{uri} {prefix}");
+                counted += sum;
+            }
+        }
+        assert_eq!(counted, chosen.iter().filter(|e| e.day.is_some()).map(|e| e.amount).sum::<Decimal>(), "{uri}");
+        if let (Some(from), Some(to)) = (from, to) {
+            assert_eq!((report["date_from"].as_str(), report["date_to"].as_str()), (Some(from), Some(to)));
+        }
+
+        let foreign = fetch("stranger@example.test").await;
+        assert_eq!((&foreign["data"]["count"], &foreign["data"]["categories"], &foreign["data"]["invalid"]), (&json!(0), &json!([]), &json!(0)));
+    }
     pool.close().await;
     db.finish().await;
 }

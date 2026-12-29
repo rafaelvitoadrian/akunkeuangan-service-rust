@@ -379,6 +379,9 @@ async fn invalid_list_parameters_return_400_with_the_parameter_name() {
         ("/api/v1/transaksikeuangan/lists?idAkun=1&jenis=1%20OR%201%3D1", "jenis"),
         ("/api/v1/transaksikeuangan/lists?idAkun=1&date_from=kemarin", "date_from"),
         ("/api/v1/transaksikeuangan/lists?idAkun=1&sort_by=id%3BDROP%20TABLE%20users", "sort_by"),
+        ("/api/v1/transaksikeuangan/report", "idAkun"),
+        ("/api/v1/transaksikeuangan/report?idAkun=1&date_to=0000-01-01", "date_to"),
+        ("/api/v1/transaksikeuangan/report?idAkun=1&jenis=masuk", "jenis"),
         ("/api/v1/category/lists?idAkun=1&category_type=x", "category_type"),
         ("/api/v1/akunkeuangan?sort_order=up", "sort_order"),
         ("/api/v2/user?limit=x", "limit"),
@@ -403,6 +406,7 @@ async fn lists_filter_and_paginate_next_to_the_existing_fields() {
     let body = json(&body);
     assert_eq!(body["data"][0]["name"], "Tabungan");
     assert_eq!(body["pagination"], serde_json::json!({"page": 1, "limit": 25, "total": 1, "total_pages": 1}));
+    assert_eq!(body["summary"], serde_json::json!({"saldo": 0}));
     let (_, _, body) = h.get_auth("/api/v1/akunkeuangan?search=lain").await;
     assert_eq!(body, r#"{"data":[]}"#);
 

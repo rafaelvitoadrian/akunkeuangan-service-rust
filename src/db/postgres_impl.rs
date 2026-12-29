@@ -7,6 +7,8 @@ use super::finance::{Change, Rejected};
 use super::list_query::{self, ListQuery};
 #[path = "postgres_finance.rs"]
 mod finance;
+#[path = "postgres_report.rs"]
+mod report;
 use crate::models::*;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -292,8 +294,16 @@ const USER_COLS: &str = concat!(
     ",",
     utc_ts!("UPDATEDDATE", "YYYY-MM-DD HH24:MI:SS")
 );
+/// The stored SALDO only covers transactions settled by the legacy engine, which
+/// does not run here. Active transactions it never settled are added on read, so
+/// the balance always agrees with the transaction list. Query without an alias.
 const AKUN_COLS: &str = concat!(
-    "ID,NAME,DESCRIPTION,ID_USER,SALDO::text,ACCOUNT_NUMBER,",
+    "ID,NAME,DESCRIPTION,ID_USER,",
+    "(SELECT COALESCE(AKUNKEUANGAN.SALDO+SUM(v.amount),AKUNKEUANGAN.SALDO,SUM(v.amount)) FROM (\
+        SELECT CASE tk.JENIS WHEN 1 THEN tk.NOMINAL WHEN 2 THEN -tk.NOMINAL END AS amount FROM TRANSAKSIKEUANGAN tk \
+        WHERE tk.ID_AKUNTRANSAKSI=AKUNKEUANGAN.ID AND tk.archived_at IS NULL AND NOT EXISTS(\
+            SELECT 1 FROM CSV_SETTLEMENTINSTRUCTION_AKUNKEUANGAN s WHERE s.INSTRUCTIONREFERENCE=tk.INTERNALREFERENCE)) v)::text,",
+    "ACCOUNT_NUMBER,",
     utc_ts!("CREATEDDATE", "YYYY-MM-DD HH24:MI:SS"),
     ",",
     utc_ts!("UPDATEDDATE", "YYYY-MM-DD HH24:MI:SS")
@@ -521,8 +531,9 @@ async fn query_transaction_list(conn: &mut PgConnection, account: i64, email: &s
     Ok((with_categories(conn, rows, email).await?, extra))
 }
 
+const OWNED: &str = "u.ident_master IS NULL AND ak.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND u.email=";
+
 fn push_transaction_filter<'a>(sql: &mut QueryBuilder<'a, Postgres>, account: i64, email: &'a str, query: &'a ListQuery) {
-    const OWNED: &str = "u.ident_master IS NULL AND ak.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND u.email=";
     sql.push(" FROM transaksikeuangan tk WHERE tk.archived_at IS NULL AND tk.id_akuntransaksi=").push_bind(account)
         .push(" AND EXISTS(SELECT 1 FROM akunkeuangan ak JOIN users u ON u.id=ak.id_user WHERE ak.id=").push_bind(account)
         .push(" AND ").push(OWNED).push_bind(email).push(")");
@@ -1282,8 +1293,8 @@ impl Repository for PostgresRepo {
     }
     fn fetch_akun_keuangan_by_email<'a>(&'a self, email: &'a str) -> BoxFut<'a, Vec<Value>> {
         Box::pin(async move {
-            sqlx::query(&format!("SELECT {AKUN_COLS},{LC_COLS} FROM AKUNKEUANGAN ak WHERE ak.ID_USER IN \
-                (SELECT u.ID FROM USERS u WHERE u.EMAIL=$1 AND u.ident_master IS NULL) AND ak.IDENT_MASTER IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 ORDER BY ak.ID"))
+            sqlx::query(&format!("SELECT {AKUN_COLS},{LC_COLS} FROM AKUNKEUANGAN WHERE ID_USER IN \
+                (SELECT u.ID FROM USERS u WHERE u.EMAIL=$1 AND u.ident_master IS NULL) AND IDENT_MASTER IS NULL AND ident_revisionstate IS DISTINCT FROM 6 ORDER BY ID"))
                 .bind(email).fetch_all(&self.pool).await?.iter().map(|row| akun_from_row(row,true)).collect()
         })
     }
@@ -1385,6 +1396,15 @@ impl Repository for PostgresRepo {
             let (list, extra) = query_transaction_list(&mut conn, id_akun, email, query).await?;
             drop(conn);
             tokio::task::spawn_blocking(move || list.into_json_bytes(id_akun, extra)).await?
+        })
+    }
+    fn transaction_report<'a>(&'a self, id_akun: i64, email: &'a str, query: &'a ListQuery) -> BoxFut<'a, Value> {
+        Box::pin(async move {
+            // One snapshot, so totals, categories and chart points agree.
+            let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+            let value = report::load(&mut tx, id_akun, email, query).await?;
+            tx.commit().await?;
+            Ok(value)
         })
     }
     fn fetch_transaksi_detail<'a>(

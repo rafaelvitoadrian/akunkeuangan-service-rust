@@ -215,6 +215,15 @@ pub trait Repository: Send + Sync {
             Ok(serde_json::to_vec(&body)?)
         })
     }
+    /// Totals per category and period for the query's date, direction and category.
+    fn transaction_report<'a>(
+        &'a self,
+        _id_akun: i64,
+        _email: &'a str,
+        _query: &'a list_query::ListQuery,
+    ) -> RepoFuture<'a, Value> {
+        Box::pin(async { anyhow::bail!("transaction reports require PostgreSQL") })
+    }
     fn fetch_transaksi_detail<'a>(
         &'a self,
         id_akun: i64,

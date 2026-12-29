@@ -517,6 +517,30 @@ pub async fn tk_lists(
     }
 }
 
+/// GET /api/v1/transaksikeuangan/report?idAkun= → {"IdAkun": <long>, "data": {...}}
+/// Optional: date_from, date_to, jenis, category_id. See docs/LIST-QUERY.md.
+pub async fn tk_report(
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<S>,
+    Extension(user): Extension<AuthUser>,
+) -> Response {
+    const PATH: &str = "/api/v1/transaksikeuangan/report";
+    let Some(id_akun) = params.get("idAkun").and_then(|raw| raw.parse::<i64>().ok()) else {
+        return errors::invalid_parameter(PATH, "idAkun must be an integer");
+    };
+    let query = match ListQuery::parse_report(&params) {
+        Ok(query) => query,
+        Err(message) => return errors::invalid_parameter(PATH, &message),
+    };
+    match state.repo.transaction_report(id_akun, &user.0, &query).await {
+        Ok(report) => Json(json!({ "data": report, "IdAkun": id_akun })).into_response(),
+        Err(error) => {
+            errors::log_failure(&error);
+            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, PATH)
+        },
+    }
+}
+
 /// GET /api/v1/transaksikeuangan/detail?idAkun=&idTk= → {"IdAkun":..., "data": TransaksiPO}
 pub async fn tk_detail(
     Query(params): Query<HashMap<String, String>>,

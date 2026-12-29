@@ -26,8 +26,10 @@ dengan sebelumnya: seluruh data, format dan urutan lama.
 
 ## Respons
 
-`page` atau `limit` menambahkan `pagination`. Khusus transaksi ada juga
-`summary`: total semua baris yang cocok, bukan hanya halaman itu.
+`page` atau `limit` menambahkan `pagination`. Transaksi dan kantong juga mendapat
+`summary`: total semua baris yang cocok, bukan hanya halaman itu. Isinya `income`
+dan `expense` untuk transaksi, dan `saldo` untuk kantong (`null` bila totalnya
+melebihi 28 digit). `GET /api/v1/akunkeuangan?limit=1` cukup untuk total saldo.
 
 ```
 GET /api/v1/transaksikeuangan/lists?idAkun=1&jenis=2&date_from=2026-12-01&date_to=2026-12-31&page=1&limit=25
@@ -48,13 +50,79 @@ GET /api/v1/transaksikeuangan/lists?idAkun=1&jenis=2&date_from=2026-12-01&date_t
 Parameter tidak valid menghasilkan 400 dengan format error biasa ditambah
 `message`, misalnya `"limit must be an integer between 1 and 200"`.
 
+## Saldo kantong
+
+`saldo` dihitung saat dibaca: saldo tersimpan + pemasukan - pengeluaran dari
+transaksi aktif. Mencatat, mengubah, memindahkan, atau menghapus transaksi
+langsung terlihat di saldo.
+
+Saldo tersimpan hanya berisi hasil settlement sistem lama. Transaksi yang
+`internalreference`-nya ada di `csv_settlementinstruction_akunkeuangan` sudah
+termasuk di dalamnya dan tidak dihitung lagi. Akibatnya, mengubah atau menghapus
+transaksi yang sudah di-settle tidak mengubah saldo.
+
+Untuk database hasil impor, pastikan tabel settlement itu ikut diimpor. Query ini
+menampilkan kantong yang perlu dicek; hasil kosong berarti aman:
+
+```sql
+SELECT a.id, a.saldo AS saldo_tersimpan, count(*) AS transaksi_belum_settle
+FROM akunkeuangan a JOIN transaksikeuangan t ON t.id_akuntransaksi = a.id
+WHERE a.ident_master IS NULL AND a.saldo <> 0 AND t.archived_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM csv_settlementinstruction_akunkeuangan s
+                  WHERE s.instructionreference = t.internalreference)
+GROUP BY a.id, a.saldo;
+```
+
+## Laporan
+
+```
+GET /api/v1/transaksikeuangan/report?idAkun=1&date_from=2026-12-01&date_to=2026-12-31
+```
+
+Filter opsional: `date_from`, `date_to`, `jenis`, `category_id`. Contoh isi
+(`buckets` dipotong):
+
+```json
+{
+  "data": {
+    "date_from": "2026-12-01", "date_to": "2026-12-31", "days": 31,
+    "count": 3, "income": 1000.50, "expense": 200.25, "net": 800.25,
+    "previous_three_month_average": { "income": 900.00, "expense": 150.00 },
+    "categories": [
+      { "category_id": 2, "category_name": "Gaji", "category_type": 1, "amount": 1000.50,
+        "count": 1, "previous_three_month_average": 900.00 },
+      { "category_id": null, "category_name": null, "category_type": 2, "amount": 200.25,
+        "count": 2, "previous_three_month_average": 150.00 }
+    ],
+    "interval": "day",
+    "buckets": [{ "date": "2026-12-01", "income": 0, "expense": 200.25 }],
+    "mismatched": 0, "undated": 0, "invalid": 0
+  },
+  "IdAkun": 1
+}
+```
+
+- Aturannya sama dengan `ReportDataset` di aplikasi: arah mengikuti
+  `category_type` bila valid, selain itu `jenis`. `mismatched` menghitung
+  transaksi yang keduanya berbeda.
+- `interval` untuk grafik: `day` sampai 31 hari, `month` sampai 120 bulan,
+  selebihnya `year`. Periode tanpa transaksi tetap ada dengan nilai 0.
+- Rata-rata memakai tiga bulan kalender penuh sebelum bulan `date_from` (atau
+  bulan ini bila kosong), dibulatkan dua desimal.
+- `categories` diurutkan dari nominal terbesar; `category_id` `null` berarti tanpa
+  kategori. Rata-rata per hari = `income` atau `expense` dibagi `days`.
+- `invalid` adalah transaksi tanpa nominal atau `jenis` yang valid; tidak ikut
+  total. `undated` ikut total tetapi tidak masuk grafik.
+- Hanya tersedia pada backend PostgreSQL.
+
 ## Pemakaian untuk aplikasi Android (`ifintrack-android/flutter_app`)
 
 | Layar | Permintaan |
 | --- | --- |
 | Transaksi | `page`, `limit=25`, `search`, `jenis`, `date_from`, `date_to`, `sort_order`; ringkasan dari `summary` |
 | Dashboard | `limit=4`: transaksi terbaru sekaligus total masuk/keluar |
-| Laporan | `date_from` dan `date_to` sesuai periode |
+| Laporan | `/report` dengan `date_from` dan `date_to`; rincian memakai `jenis` dan `category_id` |
+| Total saldo kantong | `/api/v1/akunkeuangan?limit=1`, lalu `summary.saldo` |
 | Notifikasi bank | `search=[IFINBANK:<id>]&limit=2` untuk memeriksa transaksi ganda |
 | Kategori, kantong, pengguna | `search`, `page`, `limit` |
 

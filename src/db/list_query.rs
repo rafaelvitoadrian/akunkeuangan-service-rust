@@ -80,11 +80,11 @@ fn integer(name: &str, raw: &str, max: i64) -> Result<i64, String> {
 }
 
 fn day(name: &str, raw: &str) -> Result<String, String> {
-    // The round trip rejects forms such as 2026-1-5; PostgreSQL has no year 0.
+    // The round trip rejects forms such as 2026-1-5.
     jiff::civil::Date::strptime("%Y-%m-%d", raw).ok()
-        .filter(|d| d.year() > 0 && d.strftime("%Y-%m-%d").to_string() == raw)
+        .filter(|d| d.year() >= 1900 && d.strftime("%Y-%m-%d").to_string() == raw)
         .map(|_| raw.to_string())
-        .ok_or_else(|| format!("{name} must be a date in YYYY-MM-DD format"))
+        .ok_or_else(|| format!("{name} must be a YYYY-MM-DD date from 1900 on"))
 }
 
 impl ListQuery {
@@ -144,6 +144,16 @@ impl ListQuery {
             // Newest first for dates, as in the legacy lists; A-Z for the rest.
             descending: order.unwrap_or(sort_by.ends_with("Date")),
             page,
+        }))
+    }
+
+    /// Reports use the transaction filters only: no search, sorting or pages.
+    pub fn parse_report(params: &HashMap<String, String>) -> Result<Self, String> {
+        let filters = ["date_from", "date_to", "jenis", "category_id"].into_iter()
+            .filter_map(|name| Some((name.to_string(), params.get(name)?.clone()))).collect();
+        Ok(Self::parse(List::Transactions, &filters)?.unwrap_or(Self {
+            list: List::Transactions, search: None, direction: None, category_id: None, date_from: None,
+            date_to: None, sort_by: List::Transactions.sort_fields()[0], descending: true, page: None,
         }))
     }
 
@@ -209,6 +219,10 @@ impl ListQuery {
             extra.insert("pagination".into(), pagination);
             if self.list == List::Transactions {
                 extra.insert("summary".into(), summary(&total(&rows, 1)?, &total(&rows, 2)?));
+            } else if self.list == List::Accounts {
+                // null when the total does not fit; the list itself stays usable.
+                let saldo = sum(rows.iter().map(|row| &row["saldo"])).ok();
+                extra.insert("summary".into(), json!({"saldo": super::json_shape::fmt_decimal(saldo.as_deref())}));
             }
         }
         if let Some((limit, offset)) = self.offset() {
@@ -227,11 +241,14 @@ pub fn summary(income: &str, expense: &str) -> Value {
 }
 
 fn total(rows: &[Value], direction: i64) -> Result<String> {
-    rows.iter().filter(|row| number(&row["jenis"]) == Some(direction as f64) && !row["nominal"].is_null())
-        .try_fold(Decimal::ZERO, |sum, row| {
-            sum.checked_add(Decimal::from_str(&row["nominal"].to_string())?).context("transaction total overflow")
-        })
-        .map(|sum| sum.to_string())
+    sum(rows.iter().filter(|row| number(&row["jenis"]) == Some(direction as f64)).map(|row| &row["nominal"]))
+}
+
+fn sum<'a>(mut amounts: impl Iterator<Item = &'a Value>) -> Result<String> {
+    amounts.try_fold(Decimal::ZERO, |sum, amount| {
+        if amount.is_null() { return Ok(sum); }
+        sum.checked_add(Decimal::from_str(&amount.to_string())?).context("total overflow")
+    }).map(|sum| sum.to_string())
 }
 
 /// For comparison only; amounts are never returned through this conversion.
