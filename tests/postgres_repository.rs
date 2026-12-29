@@ -1596,7 +1596,13 @@ async fn the_service_runs_with_a_restricted_database_role() {
     let db = TestDb::new().await;
     let owner = db.repo().await;
     let role = format!("app_{}", uuid::Uuid::new_v4().simple());
-    assert!(owner.provision_runtime_role("postgres", "isolated-password").await.is_err());
+    // Neither the owner itself nor an existing administrative role is taken over.
+    let current: String = sqlx::query_scalar("SELECT current_user::text").fetch_one(&db.admin).await.unwrap();
+    sqlx::query(&format!("CREATE ROLE {role} CREATEROLE")).execute(&db.admin).await.unwrap();
+    for refused in [&current, &role] {
+        assert!(owner.provision_runtime_role(refused, "isolated-password").await.is_err(), "{refused}");
+    }
+    sqlx::query(&format!("DROP ROLE {role}")).execute(&db.admin).await.unwrap();
     // Repeatable, and values are quoted.
     for password in ["first", "it's \\ \"quoted\" %L"] {
         owner.provision_runtime_role(&role, password).await.unwrap();
