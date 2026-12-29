@@ -18,11 +18,16 @@ pub fn password_too_short(password: &str) -> bool {
     password.chars().count() < MIN_PASSWORD_CHARS
 }
 
-/// SecurityUtil.getSecurityKey() — random HS512 key per-boot, atau key statis test.
+/// Shortest accepted JWT_SIGNING_KEY; 64 hex characters carry 256 random bits.
+const MIN_SIGNING_KEY_CHARS: usize = 64;
+
+/// SecurityUtil.getSecurityKey() — key dari JWT_SIGNING_KEY, random per-boot, atau key statis test.
 #[derive(Clone)]
 pub enum SecurityKey {
     /// Random per-restart (default). Di Java: MacProvider.generateKey(SignatureAlgorithm.HS512)
     Random(Vec<u8>),
+    /// JWT_SIGNING_KEY: sesi bertahan setelah restart dan berlaku di semua replica.
+    Configured(Vec<u8>),
     /// Key statis saat is.test=true: bytes UTF-8 dari "1234567890123456" (16 byte)
     Test,
 }
@@ -38,9 +43,20 @@ impl SecurityKey {
         }
     }
 
+    /// An unset or blank value keeps the random key. A short one is an error, so
+    /// a weak key never signs sessions. The value itself is never reported.
+    pub fn from_setting(value: Option<&str>) -> anyhow::Result<Self> {
+        let Some(key) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::new(false));
+        };
+        anyhow::ensure!(key.len() >= MIN_SIGNING_KEY_CHARS,
+            "JWT_SIGNING_KEY must have at least {MIN_SIGNING_KEY_CHARS} characters; generate one with: openssl rand -hex 64");
+        Ok(Self::Configured(key.as_bytes().to_vec()))
+    }
+
     fn bytes(&self) -> Vec<u8> {
         match self {
-            SecurityKey::Random(k) => k.clone(),
+            SecurityKey::Random(k) | SecurityKey::Configured(k) => k.clone(),
             SecurityKey::Test => b"1234567890123456".to_vec(),
         }
     }
@@ -195,5 +211,29 @@ mod tests {
             .unwrap();
         // Key random per-boot: token dari instance lain harus ditolak
         assert!(validate_token(&tok, &SecurityKey::new(false)).is_none());
+    }
+
+    #[test]
+    fn configured_key_keeps_sessions_across_restarts_and_replicas() {
+        let token = |key: &SecurityKey| generate_token("a@b.c", "http://x", "http://x/y", key, jiff::Timestamp::now().as_second()).unwrap();
+        let load = |value: &str| SecurityKey::from_setting(Some(value)).unwrap();
+        let (one, two) = ("a1".repeat(64), "b2".repeat(64));
+        let session = token(&load(&one));
+        assert_eq!(validate_token(&session, &load(&format!(" {one}\n"))), Some("a@b.c".to_string()));
+        assert!(validate_token(&session, &load(&two)).is_none());
+        // Without the setting every start still has its own key.
+        for unset in [None, Some(""), Some("  ")] {
+            let key = SecurityKey::from_setting(unset).unwrap();
+            assert!(validate_token(&token(&key), &SecurityKey::from_setting(unset).unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn short_signing_key_is_refused_without_revealing_it() {
+        let Err(error) = SecurityKey::from_setting(Some("1234567890123456")) else { panic!("accepted a short key") };
+        assert!(error.to_string().contains("at least 64"));
+        assert!(!error.to_string().contains("1234567890"));
+        assert!(SecurityKey::from_setting(Some(&"x".repeat(63))).is_err());
+        assert!(SecurityKey::from_setting(Some(&"x".repeat(64))).is_ok());
     }
 }

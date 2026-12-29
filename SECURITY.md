@@ -21,13 +21,18 @@ Historical revisions may retain earlier hashes. Do not roll back to
 a binary without Argon2id support after setting new passwords. Use HTTPS and send login fields via a
 form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Without a client address, one anonymous client can use up the overall limit.
 If a trusted proxy always overwrites a client address header, set `LOGIN_CLIENT_IP_HEADER` to its name (for example `x-real-ip`)
-to add a limit of 30 attempts per client. The value must be an address without a port; anything else keeps only the overall limit. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
-startup, so run one replica and sign in again after each deployment.
+to add a limit of 30 attempts per client. The value must be an address without a port; anything else keeps only the overall limit. Supplement this at the gateway and allow only trusted frontend origins. Set
+`JWT_SIGNING_KEY` to at least 64 random characters (`openssl rand -hex 64`) to
+keep sessions valid across restarts and to run more than one replica. Store it
+as a secret and use a different key per environment: whoever holds it can forge
+sessions. Changing it signs everyone out. Without it the key is random at every
+startup, so run one replica and sign in again after each deployment. Login
+limits are counted per process and multiply with the number of replicas.
 Password, activation and identity changes rotate the PostgreSQL session
 generation at commit. All prior tokens fail on the next protected request.
 Already running requests may finish. HTTP JSON fields are unchanged.
 The JWT header carries a signed session identifier in `kid`. The server
-always verifies with its in-memory key.
+always verifies with its own key, never one named by the token.
 
 ## PostgreSQL API behavior
 

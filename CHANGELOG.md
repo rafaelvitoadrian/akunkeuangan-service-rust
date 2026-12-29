@@ -14,6 +14,8 @@
   `/event/events` and `/event/evententries`. See docs/AUDIT.md. Migration
   `202612290001` adds the `auditevent` table; images without it refuse to start
   on a migrated database.
+- `JWT_SIGNING_KEY` keeps sessions valid across restarts and replicas. Without it
+  the key stays random per start. See docs/RAILWAY.md.
 
 ## 1.0.1 - Unreleased
 

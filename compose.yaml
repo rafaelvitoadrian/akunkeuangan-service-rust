@@ -35,6 +35,8 @@ services:
       REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
+      # Keeps sessions valid across restarts and replicas: openssl rand -hex 64
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:-}
       APP_LOG_FILE: ""
     ports:
       - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
