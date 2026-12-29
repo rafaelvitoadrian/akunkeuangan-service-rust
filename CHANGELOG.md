@@ -31,6 +31,9 @@
 - Master user emails are unique in the database. Existing duplicates only log a
   warning at startup until they are resolved.
 - Base images are pinned by digest, and the Railway CLI by checksum.
+- `GET /api/v1/akunkeuangan/test` also returns the user's permanent ID in the
+  `X-User-Id` header. Tebby uses it to keep chat history with its owner when an
+  email address is reused.
 
 ## 1.0.1 - Unreleased
 

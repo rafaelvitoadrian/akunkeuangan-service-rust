@@ -395,14 +395,21 @@ pub async fn akun_get_by_id(State(state): State<S>, Extension(actor): Extension<
 
 /// GET /api/v1/akunkeuangan/test → String polos dengan Content-Type: application/xml
 /// (TEMUAN: content-type XML tapi body string username — dipertahankan)
-pub async fn akun_test(Extension(user): Extension<AuthUser>) -> Response {
+/// `X-User-Id` is an addition: Tebby ties chat history to it, so that a reused
+/// email does not open the previous owner's conversations.
+pub async fn akun_test(State(state): State<S>, Extension(user): Extension<AuthUser>) -> Response {
     let email = user.0;
-    (
+    let id = actor_ident(&state, &email).await;
+    let mut response = (
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml;charset=UTF-8")],
         email,
     )
-        .into_response()
+        .into_response();
+    if let Some(id) = id {
+        response.headers_mut().insert("x-user-id", id.into());
+    }
+    response
 }
 
 /// POST /api/v1/akunkeuangan → 200 AkunKeuanganPO (accountNumber di-generate dulu)
