@@ -255,6 +255,9 @@ async fn protected_without_token_403_empty_body() {
         "/api/v1/akunkeuangan",
         "/api/v1/category/lists?idAkun=1",
         "/event/evententries?eventId=x",
+        "/event/events",
+        "/event/eventtypes",
+        "/event/evententrynames",
     ] {
         let (status, _, body) = h.get(path).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "path {path}");

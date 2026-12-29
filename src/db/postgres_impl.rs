@@ -9,6 +9,8 @@ use super::list_query::{self, ListQuery};
 mod finance;
 #[path = "postgres_report.rs"]
 mod report;
+#[path = "postgres_audit.rs"]
+pub(super) mod audit;
 use crate::models::*;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -195,6 +197,8 @@ impl PostgresRepo {
             ("SECURITY_FUNCTION", "ID,FUNCTION_NAME,AUTHLEVEL_ID,DESCRIPTION".into()),
             ("ACCESSLEVEL", "ID,NAME".into()),
             ("AUTHLEVEL", "ID,NAME".into()),
+            ("AUDITEVENT", "EVENTID,EVENTNAME,EVENTTYPE,PARENTID,USERNAME,PARTICIPANTMAINID,EVENTTIMESTAMP,NANOSECONDSONTIMESTAMP,REMOTEHOST".into()),
+            ("AUDITEVENTENTRY", "IDENT_AUDITEVENTENTRY,EVENTID,ENTRYNAME,ENTRYTIMESTAMP,NANOSECONDSONTIMESTAMP,BUSINESSIDENTIFIER,ENTRYDATA,COMPRESSEDENTRYDATA,ENTITYNAME,ENTITYID,MASTERID,REVISIONID".into()),
         ] {
             sqlx::query(&format!("SELECT {cols} FROM {table} LIMIT 0"))
                 .execute(&pool)
@@ -776,7 +780,7 @@ async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) -> 
     if !create {
         super::postgres_security::replace_assignments(conn,input.ident_entity,&assignments.ids).await?;
     }
-    let id = lc_sql::persist(
+    let (id, written) = lc_sql::persist(
         conn,
         "USERS",
         "users_sequence",
@@ -795,7 +799,9 @@ async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) -> 
     for profile in &assignments.individual {
         sqlx::query("UPDATE permissionprofile SET user_id=$2 WHERE id=$1")
             .bind(profile).bind(id).execute(&mut *conn).await?;
+        audit::record(conn, audit::Kind::Profile, &[(audit::CREATED, *profile)]).await?;
     }
+    audit::record(conn, audit::Kind::User, &written).await?;
     let mut value = write_entity_response(conn, "USERS", id, create || creates_revision).await?;
     value["name"] = json!(req.name);
     value["email"] = json!(req.email);
@@ -861,7 +867,7 @@ async fn save_account(
         ("CREATEDDATE", None),
         ("UPDATEDDATE", None),
     ];
-    let id = lc_sql::persist(
+    let (id, written) = lc_sql::persist(
         conn,
         "AKUNKEUANGAN",
         "seq_account_composite",
@@ -871,6 +877,7 @@ async fn save_account(
         create,
     )
     .await?;
+    audit::record(conn, audit::Kind::Account, &written).await?;
     let mut value = write_entity_response(conn, "AKUNKEUANGAN", id, true).await?;
     value["name"] = json!(req.name);
     value["description"] = json!(req.description);
@@ -989,6 +996,7 @@ async fn save_category(
         ("UPDATEDDATE", updated),
     ];
     lc_sql::write_fields(conn, "CATEGORY", id, &fields, create).await?;
+    audit::record(conn, audit::Kind::Category, &[(if create { audit::CREATED } else { audit::UPDATED }, id)]).await?;
     let row = sqlx::query(&format!("SELECT {CATEGORY_COLS} FROM CATEGORY WHERE ID=$1"))
         .bind(id)
         .fetch_one(&mut *conn)
@@ -1059,6 +1067,7 @@ async fn save_transaksi(
         ("INTERNALREFERENCE", internal),
     ];
     lc_sql::write_fields(conn, "TRANSAKSIKEUANGAN", id, &fields, create).await?;
+    audit::record(conn, audit::Kind::Transaction, &[(if create { audit::CREATED } else { audit::UPDATED }, id)]).await?;
     let row = sqlx::query(&format!(
         "SELECT {TK_COLS} FROM TRANSAKSIKEUANGAN WHERE ID=$1"
     ))
@@ -1125,6 +1134,7 @@ impl Repository for PostgresRepo {
             sqlx::query("UPDATE users SET ident_revisionstate=6,ident_activationtype=2,lastupdatetime=LOCALTIMESTAMP,
                 ident_lastupdateuser=(SELECT id FROM users WHERE email=$2 AND ident_master IS NULL) WHERE id=$1")
                 .bind(id).bind(email).execute(&mut *tx).await?;
+            audit::record(&mut tx, audit::Kind::User, &[(audit::DELETED, id)]).await?;
             tx.commit().await?;
             Ok(true)
         })
@@ -1265,8 +1275,9 @@ impl Repository for PostgresRepo {
                     _ => {}
                 }
             }
-            let id =
+            let (id, written) =
                 lc_sql::persist(&mut tx, "USERS", "users_sequence", id, lc, fields, false).await?;
+            audit::record(&mut tx, audit::Kind::User, &written).await?;
             let value = write_entity_response(&mut tx, "USERS", id, creates_revision).await?;
             tx.commit().await?;
             Ok(value)
@@ -1287,6 +1298,7 @@ impl Repository for PostgresRepo {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            audit::record(&mut tx, audit::Kind::User, &[(audit::DELETED, id)]).await?;
             tx.commit().await?;
             Ok(true)
         })
@@ -1455,27 +1467,17 @@ impl Repository for PostgresRepo {
         })
     }
     fn fetch_event_entries<'a>(&'a self, event_id: &'a str) -> BoxFut<'a, Vec<Value>> {
+        Box::pin(async move { audit::entries(&mut *self.pool.acquire().await?, event_id).await })
+    }
+    fn fetch_audit_events<'a>(&'a self, query: &'a crate::audit::EventQuery) -> BoxFut<'a, Vec<Value>> {
+        Box::pin(async move { audit::events(&mut *self.pool.acquire().await?, query).await })
+    }
+    fn record_login<'a>(&'a self, email: &'a str, success: bool) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            let rows = sqlx::query("SELECT IDENT_AUDITEVENTENTRY,ENTRYNAME,TO_CHAR(ENTRYTIMESTAMP,'YYYY-MM-DD HH24:MI:SS'),NANOSECONDSONTIMESTAMP,BUSINESSIDENTIFIER,ENTRYDATA,COMPRESSEDENTRYDATA,ENTITYNAME,ENTITYID,MASTERID,REVISIONID FROM AUDITEVENTENTRY WHERE EVENTID=$1 ORDER BY IDENT_AUDITEVENTENTRY")
-                .bind(event_id).fetch_all(&self.pool).await?;
-            rows.iter()
-                .map(|row| {
-                    super::audit_gson::entry_json(
-                        row.try_get(0)?,
-                        event_id,
-                        text(row, 1)?,
-                        text(row, 2)?,
-                        row.try_get(3)?,
-                        text(row, 4)?,
-                        text(row, 5)?,
-                        row.try_get(6)?,
-                        text(row, 7)?,
-                        row.try_get(8)?,
-                        row.try_get(9)?,
-                        row.try_get(10)?,
-                    )
-                })
-                .collect()
+            let mut tx = self.pool.begin().await?;
+            audit::record_login(&mut tx, email, success).await?;
+            tx.commit().await?;
+            Ok(())
         })
     }
 }

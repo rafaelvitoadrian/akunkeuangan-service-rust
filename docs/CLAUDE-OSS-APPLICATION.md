@@ -37,8 +37,8 @@ It is intended to preserve the request and response formats of an existing
 Java application during backend migration. Its scope includes account,
 category and transaction CRUD, user roles and permission profiles, lifecycle
 behavior, startup schema migrations, and regression tests. Docker Compose
-deployment is prepared for rolling and versioned images. JMS, settlement
-processing and audit writes are outside the current release scope.
+deployment is prepared for rolling and versioned images. JMS and settlement
+processing are outside the current release scope.
 
 ## Draft planned use of Claude
 

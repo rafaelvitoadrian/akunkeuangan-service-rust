@@ -1,9 +1,10 @@
 //! Require a signed token and current session generation for protected routes.
 //! Readiness is mounted separately by the router.
 
+use super::request_log::RequestId;
 use crate::auth::validate_session;
 use crate::AppState;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header::AUTHORIZATION, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -31,12 +32,12 @@ pub async fn authenticate(
         .and_then(|v| v.to_str().ok());
 
     let Some(header_value) = header else {
-        if is_permit_all(&path) { return next.run(req).await; }
+        if is_permit_all(&path) { return run(req, next, None).await; }
         return crate::api::errors::empty_body(StatusCode::FORBIDDEN);
     };
 
     let Some(token) = header_value.strip_prefix("Bearer ") else {
-        if is_permit_all(&path) { return next.run(req).await; }
+        if is_permit_all(&path) { return run(req, next, None).await; }
         return crate::api::errors::empty_body(StatusCode::FORBIDDEN);
     };
 
@@ -54,12 +55,25 @@ pub async fn authenticate(
             let reads = req.method().is_safe();
             if !reads { record_actor(&state, &email).await; }
             req.extensions_mut().insert(AuthUser(email.clone()));
-            let response = next.run(req).await;
+            let response = run(req, next, Some(email.clone())).await;
             if reads && response.status() == StatusCode::NOT_ACCEPTABLE { record_actor(&state, &email).await; }
             response
         }
         None => crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
     }
+}
+
+/// Run the handler as one audit event.
+async fn run(req: Request, next: Next, actor: Option<String>) -> Response {
+    let remote_host = super::login_limit::proxy_address(req.headers())
+        .or_else(|| req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|v| v.0.ip().to_canonical()));
+    let origin = crate::audit::Origin {
+        id: req.extensions().get::<RequestId>().map(|v| v.0.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        path: req.uri().path().to_string(),
+        actor,
+        remote_host: remote_host.map(|v| v.to_string()),
+    };
+    crate::audit::ORIGIN.scope(origin, next.run(req)).await
 }
 
 async fn record_actor(state: &AppState, email: &str) {

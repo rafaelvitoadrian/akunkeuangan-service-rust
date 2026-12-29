@@ -141,6 +141,7 @@ pub(super) async fn lock_master(conn: &mut PgConnection, table: &str, id: i64) -
     Ok(())
 }
 
+/// Returns the ID to answer with and every row written, for the audit trail.
 pub(super) async fn persist(
     conn: &mut PgConnection,
     table: &str,
@@ -149,8 +150,8 @@ pub(super) async fn persist(
     mut lc: Lifecycle,
     fields: Fields,
     create: bool,
-) -> Result<i64> {
-    use super::postgres_impl::load_lifecycle;
+) -> Result<(i64, Vec<(&'static str, i64)>)> {
+    use super::postgres_impl::{audit::{CREATED, UPDATED}, load_lifecycle};
     let now = crate::util::app_now_string();
     if create {
         ensure!(
@@ -180,7 +181,7 @@ pub(super) async fn persist(
         lc.ident_revision = Some(revision_id);
         lc.revision_effective_from = Some(now);
         write(conn, table, master_id, &lc, &fields, false).await?;
-        return Ok(master_id);
+        return Ok((master_id, vec![(CREATED, master_id), (CREATED, revision_id)]));
     }
     ensure!(input_id > 0, "updateLifecycled: missing primary key");
     ensure!(lc.activation_type.is_some(), "null activation type");
@@ -202,7 +203,7 @@ pub(super) async fn persist(
         write(conn, table, revision_id, &pending, &fields, false).await?;
         if table=="USERS" { super::postgres_security::copy_assignments(conn,master_id,revision_id).await?; }
         write(conn, table, master_id, &lc, &fields, false).await?;
-        return Ok(input_id);
+        return Ok((input_id, vec![(UPDATED, revision_id), (UPDATED, master_id)]));
     } else {
         ensure!(!future, "lifecycleentity.pending.future.revisions");
         let id = next_seq(conn, sequence).await?;
@@ -227,6 +228,7 @@ pub(super) async fn persist(
     }
     write(conn, table, revision_id, &lc, &revision_fields, inserting).await?;
     if table=="USERS" { super::postgres_security::copy_assignments(conn,input_id,revision_id).await?; }
+    let mut written = vec![(if inserting { CREATED } else { UPDATED }, revision_id)];
     if effective {
         if let Some(old) = master.ident_revision.filter(|v| *v != revision_id) {
             sqlx::query(&format!(
@@ -236,6 +238,7 @@ pub(super) async fn persist(
             .bind(old)
             .execute(&mut *conn)
             .await?;
+            written.push((UPDATED, old));
         }
         let mut new_master = lc;
         new_master.ident_master = None;
@@ -247,6 +250,7 @@ pub(super) async fn persist(
             }
         }
         write(conn, table, master_id, &new_master, &master_fields, false).await?;
+        written.push((UPDATED, master_id));
         if table=="USERS" { super::postgres_security::copy_assignments(conn,revision_id,master_id).await?; }
     } else if master.activation_type.as_ref().map(|v| v.0) == Some(5) {
         let mut copied = master;
@@ -254,7 +258,8 @@ pub(super) async fn persist(
         copied.last_update_user_ident = lc.last_update_user_ident;
         copied.requested_activation_date = lc.requested_activation_date;
         write(conn, table, master_id, &copied, &fields, false).await?;
+        written.push((UPDATED, master_id));
         if table=="USERS" { super::postgres_security::copy_assignments(conn,revision_id,master_id).await?; }
     }
-    Ok(input_id)
+    Ok((input_id, written))
 }

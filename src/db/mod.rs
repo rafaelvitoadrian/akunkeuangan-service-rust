@@ -242,6 +242,13 @@ pub trait Repository: Send + Sync {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Vec<Value>>> + Send + '_>>;
     // Audit
+    /// Record a login attempt that passed the rate limit. PostgreSQL only.
+    fn record_login<'a>(&'a self, _email: &'a str, _success: bool) -> RepoFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn fetch_audit_events<'a>(&'a self, _query: &'a crate::audit::EventQuery) -> RepoFuture<'a, Vec<Value>> {
+        Box::pin(async { anyhow::bail!("the audit trail requires PostgreSQL") })
+    }
     fn fetch_event_entries<'a>(
         &'a self,
         event_id: &'a str,
