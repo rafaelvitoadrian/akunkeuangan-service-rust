@@ -1,0 +1,90 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index de25c57..45f1b5f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -24,20 +24,16 @@ dependencies = [
+  "anyhow",
+  "argon2",
+  "axum",
+- "base64",
+  "flate2",
+  "hex",
+- "hmac",
+  "http-body-util",
+  "jiff",
+  "jsonwebtoken",
+- "once_cell",
+  "oracle",
+  "percent-encoding",
+  "rand 0.8.8",
+  "regex",
+  "rust_decimal",
+- "rust_decimal_macros",
+  "serde",
+  "serde_json",
+  "sha1",
+@@ -1686,16 +1682,6 @@ dependencies = [
+  "zmij",
+ ]
+ 
+-[[package]]
+-name = "rust_decimal_macros"
+-version = "1.40.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "74a5a6f027e892c7a035c6fddb50435a1fbf5a734ffc0c2a9fed4d0221440519"
+-dependencies = [
+- "quote",
+- "syn 2.0.119",
+-]
+-
+ [[package]]
+ name = "rustls"
+ version = "0.23.46"
+diff --git a/Cargo.toml b/Cargo.toml
+index af205eb..9bb4504 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -32,14 +32,12 @@ serde_json = { version = "1", features = ["preserve_order"] } # preserve_order:
+ 
+ # Desimal presisi untuk uang (BigDecimal Java) — JANGAN f64
+ rust_decimal = { version = "1", features = ["serde-with-arbitrary-precision"] }
+-rust_decimal_macros = "1"
+ 
+ # Waktu — format tanggal eksplisit sesuai @JsonFormat di entity Java
+ jiff = { version = "0.2", features = ["serde"] }
+ 
+ # JWT HS512 — meniru io.jsonwebtoken (jjwt 0.9.0)
+ jsonwebtoken = "9"
+-hmac = "0.12"
+ sha2 = "0.10"      # SHA-256 (PasswordHelper) & SHA-1 via sha1
+ sha1 = "0.10"      # SHA-1 (PasswordHashUtil, login lama)
+ hex = "0.4"
+@@ -58,8 +56,6 @@ tower = "0.5"
+ tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
+ tracing = "0.1"
+ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+-once_cell = "1"
+-base64 = "0.22"
+ uuid = { version = "1", features = ["v4"] }
+ regex = "1"
+ thiserror = "2"
+diff --git a/src/auth.rs b/src/auth.rs
+index 0d83279..8937639 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -8,15 +8,10 @@
+ //!   * SHA-1 hex (kolom `password`) untuk login lama (authenticateUser)
+ //!   * SHA-256(salt+password) hex (kolom PWD+salt) untuk loginv2 / update
+ 
+-use hmac::Hmac;
+ use rand::RngCore;
+ use sha1::{Digest, Sha1};
+ use sha2::Sha256;
+ 
+-// HS512 via jsonwebtoken crate (ring backend) — tidak perlu Hmac manual,
+-// tapi Hmac/sha2 tetap dipakai untuk PasswordHelper SHA-256.
+-type _HmacSha512 = Hmac<Sha256>;
+-
+ /// SecurityUtil.getSecurityKey() — random HS512 key per-boot, atau key statis test.
+ #[derive(Clone)]
+ pub enum SecurityKey {

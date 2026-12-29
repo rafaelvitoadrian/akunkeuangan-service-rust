@@ -1,0 +1,36 @@
+diff --git a/tests/contract.rs b/tests/contract.rs
+index c6f406e..9554812 100644
+--- a/tests/contract.rs
++++ b/tests/contract.rs
+@@ -435,6 +435,31 @@ async fn json_endpoints_reject_unsupported_media_before_parsing() {
+     }
+ }
+ 
++#[tokio::test]
++async fn change_password_verifies_the_current_password_when_it_is_sent() {
++    // A separate user, because all tests share one login window per email.
++    let email = "current@example.test";
++    let mem = db::memory::MemoryRepo::new();
++    mem.seed_user(1, email, TEST_PASSWORD, None);
++    let key = auth::SecurityKey::new(true);
++    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
++    let token = auth::generate_token(email, "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
++    let change = |body: String| h.send(Request::builder().method("POST")
++        .uri("/api/v2/user/change-password")
++        .header(header::AUTHORIZATION, format!("Bearer {token}"))
++        .header(header::CONTENT_TYPE, "application/json")
++        .body(Body::from(body)).unwrap());
++    for wrong in ["", "wrong"] {
++        let body = format!(r#"{{"identUser":1,"newPassword":"replacement-password","currentPassword":"{wrong}"}}"#);
++        assert_eq!(change(body).await.0, StatusCode::BAD_REQUEST);
++    }
++    let (status, _, _) = h.post_form("/api/v1/user/loginv2?email=current%40example.test&password=password").await;
++    assert_eq!(status, StatusCode::OK, "a rejected change must keep the password");
++    assert_eq!(change(r#"{"identUser":1,"newPassword":"replacement-password","currentPassword":"password"}"#.into()).await.0, StatusCode::OK);
++    // Existing clients do not send the field; REQUIRE_CURRENT_PASSWORD is off here.
++    assert_eq!(change(r#"{"identUser":1,"newPassword":"another-replacement"}"#.into()).await.0, StatusCode::OK);
++}
++
+ #[tokio::test]
+ async fn invalid_token_has_empty_body_and_security_headers() {
+     let h = Harness::new();

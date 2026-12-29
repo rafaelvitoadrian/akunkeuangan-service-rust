@@ -1,0 +1,31 @@
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..655465e 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -273,6 +273,26 @@ async fn large_transaction_list_preserves_complete_legacy_response() {
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn editing_a_past_revision_does_not_restore_its_password() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    repo.bootstrap_user("member@example.test", "first-password").await.unwrap();
++    let id = repo.resolve_actor_ident("member@example.test").await.unwrap().unwrap();
++    let past = repo.fetch_user_by_id(id).await.unwrap().unwrap()["identRevision"].as_i64().unwrap();
++    repo.change_password(id, "second-password").await.unwrap();
++    let edit = |target: i64, activation: i64| serde_json::from_value::<UsersRequest>(json!({"name":"Member","email":"member@example.test",
++        "username":"member","lifecycleEntity":{"identEntity":target,"activationType":{"identActivationType":activation}}})).unwrap();
++    repo.update_user(edit(id, 5)).await.unwrap();
++    repo.update_user(edit(past, 5)).await.unwrap();
++    repo.update_user(edit(id, 1)).await.unwrap();
++    assert!(repo.authenticate_user_v2("member@example.test", "second-password").await.unwrap());
++    assert!(!repo.authenticate_user_v2("member@example.test", "first-password").await.unwrap());
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn postgres_lifecycle_relations_precision_passwords_and_rollback() {

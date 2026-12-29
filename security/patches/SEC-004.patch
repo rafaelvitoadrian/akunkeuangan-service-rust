@@ -1,0 +1,175 @@
+diff --git a/SECURITY.md b/SECURITY.md
+index 85d7ad6..4ecc521 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -16,7 +16,9 @@ A stale concurrent login must retry. Dormant accounts require login
+ or an administrator-assisted password reset to complete migration.
+ Historical revisions may retain earlier hashes. Do not roll back to
+ a binary without Argon2id support after setting new passwords. Use HTTPS and send login fields via a
+-form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
++form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Without a client address, one anonymous client can use up the overall limit.
++If a trusted proxy always overwrites a client address header, set `LOGIN_CLIENT_IP_HEADER` to its name (for example `x-real-ip`)
++to add a limit of 30 attempts per client. The value must be an address without a port; anything else keeps only the overall limit. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
+ startup, so run one replica and sign in again after each deployment.
+ Password, activation and identity changes rotate the PostgreSQL session
+ generation at commit. All prior tokens fail on the next protected request.
+diff --git a/compose.latest.yaml b/compose.latest.yaml
+index 3a5a4be..676293c 100644
+--- a/compose.latest.yaml
++++ b/compose.latest.yaml
+@@ -33,6 +33,7 @@ services:
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
++      LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
+       APP_LOG_FILE: ""
+     ports:
+       - "${HOST_PORT:-9091}:9091"
+diff --git a/compose.postgres.yaml b/compose.postgres.yaml
+index b8235f6..d112d8a 100644
+--- a/compose.postgres.yaml
++++ b/compose.postgres.yaml
+@@ -36,6 +36,7 @@ services:
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
++      LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
+       APP_LOG_FILE: ""
+     ports:
+       - "${HOST_PORT:-9091}:9091"
+diff --git a/compose.yaml b/compose.yaml
+index 3a5a4be..676293c 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -33,6 +33,7 @@ services:
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
++      LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
+       APP_LOG_FILE: ""
+     ports:
+       - "${HOST_PORT:-9091}:9091"
+diff --git a/src/api/login_limit.rs b/src/api/login_limit.rs
+index 93716fa..2d4aaf9 100644
+--- a/src/api/login_limit.rs
++++ b/src/api/login_limit.rs
+@@ -1,34 +1,94 @@
+ //! Shared budget across both login versions, bounded to 300 distinct keys.
+-use std::{collections::HashMap, sync::{LazyLock,Mutex}, time::{Duration, Instant}};
++//! LOGIN_CLIENT_IP_HEADER adds a per-client budget, so one anonymous client
++//! cannot use up the global budget and lock every user out.
++use axum::http::HeaderMap;
++use std::{collections::HashMap, net::IpAddr, sync::{LazyLock,Mutex}, time::{Duration, Instant}};
+ use sha2::{Digest, Sha256};
+ 
+ #[derive(Default)]
+ struct Window {
+     buckets: HashMap<[u8;32], u8>,
++    clients: HashMap<IpAddr, u8>,
+     start: Option<Instant>,
+     total: usize,
+ }
+ impl Window {
+-    fn allow(&mut self, email: &str, now: Instant) -> bool {
++    fn allow(&mut self, email: &str, now: Instant) -> bool { self.allow_from(None, email, now) }
++    fn allow_from(&mut self, client: Option<IpAddr>, email: &str, now: Instant) -> bool {
+         if self.start.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)) {
+             self.buckets.clear();
++            self.clients.clear();
+             self.total = 0;
+             self.start = Some(now);
+         }
+         if self.total >= 300 { return false; }
++        if client.is_some_and(|ip| self.clients.get(&ip).is_some_and(|n| *n >= 30)) { return false; }
+         let key: [u8;32] = Sha256::digest(email.trim().to_lowercase().as_bytes()).into();
+         let count = self.buckets.entry(key).or_default();
+         if *count >= 10 { return false; }
+         *count += 1;
++        if let Some(ip) = client { *self.clients.entry(ip).or_default() += 1; }
+         self.total += 1;
+         true
+     }
+ }
++static WINDOW: LazyLock<Mutex<Window>> = LazyLock::new(Default::default);
++
+ pub fn allow(email: &str) -> bool {
+-    static WINDOW: LazyLock<Mutex<Window>> = LazyLock::new(Default::default);
+     WINDOW.lock().is_ok_and(|mut window| window.allow(email, Instant::now()))
+ }
+ 
++/// Set the header only when a trusted proxy always overwrites it; a client could
++/// otherwise choose its own address. Unset keeps the global and email limits only.
++pub fn allow_from(headers: &HeaderMap, email: &str) -> bool {
++    static HEADER: LazyLock<Option<String>> = LazyLock::new(|| {
++        std::env::var("LOGIN_CLIENT_IP_HEADER").ok().filter(|v| !v.trim().is_empty())
++    });
++    let Some(client) = HEADER.as_deref().and_then(|name| client_ip(headers, name)) else {
++        return allow(email);
++    };
++    WINDOW.lock().is_ok_and(|mut window| window.allow_from(Some(client), email, Instant::now()))
++}
++
++/// The nearest proxy appends the last address, so earlier ones are not trusted.
++fn client_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
++    let value = headers.get_all(name.trim()).iter().next_back()?.to_str().ok()?;
++    let ip: IpAddr = value.rsplit(',').next()?.trim().parse().ok()?;
++    Some(match ip {
++        // One IPv6 customer usually controls a whole /64.
++        IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => {
++            IpAddr::V6((u128::from(ip) >> 64 << 64).into())
++        }
++        ip => ip.to_canonical(),
++    })
++}
++
++#[test]
++fn one_client_cannot_use_up_the_global_window() {
++    let mut window = Window::default();
++    let now = Instant::now();
++    let attacker = Some("192.0.2.1".parse().unwrap());
++    let accepted = (0..1_000).filter(|i| window.allow_from(attacker, &i.to_string(), now)).count();
++    assert_eq!(accepted, 30);
++    assert!(window.allow_from(Some("192.0.2.2".parse().unwrap()), "user", now));
++    assert!(window.allow_from(attacker, "user", now + Duration::from_secs(60)));
++}
++
++#[test]
++fn client_address_comes_from_the_nearest_proxy() {
++    let ip = |values: &[&str]| {
++        let mut headers = HeaderMap::new();
++        for value in values { headers.append("x-forwarded-for", value.parse().unwrap()); }
++        client_ip(&headers, "X-Forwarded-For").map(|ip| ip.to_string())
++    };
++    assert_eq!(ip(&["198.51.100.9, 192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["198.51.100.9", "192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["2001:db8:1:2:3:4:5:6"]).as_deref(), Some("2001:db8:1:2::"));
++    assert_eq!(ip(&["::ffff:192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["unknown"]), None);
++    assert_eq!(ip(&[]), None);
++}
++
+ #[test]
+ fn bounded_login_window() {
+     let mut window = Window::default();
+diff --git a/src/api/routes.rs b/src/api/routes.rs
+index 5f15b73..348cff2 100644
+--- a/src/api/routes.rs
++++ b/src/api/routes.rs
+@@ -47,7 +47,7 @@ pub async fn login(
+     };
+ 
+     // Both login versions use the same Argon2id store after migration.
+-    if !super::login_limit::allow(email) {
++    if !super::login_limit::allow_from(&headers, email) {
+         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
+     }
+     let authenticated = match state
+@@ -113,7 +113,7 @@ pub async fn loginv2(
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/loginv2");
+     };
+ 
+-    if !super::login_limit::allow(email) {
++    if !super::login_limit::allow_from(&headers, email) {
+         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
+     }
+     let authenticated = match state.repo.login_session(email, password, true).await {

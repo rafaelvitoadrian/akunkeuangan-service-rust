@@ -1,0 +1,200 @@
+diff --git a/SECURITY.md b/SECURITY.md
+index 85d7ad6..73bc569 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -10,6 +10,8 @@ access tokens or database dumps in public issues or merge requests.
+ 
+ The PostgreSQL service keeps the legacy user response keys `password`,
+ `pwdHash` and `salt` with null values. New passwords use Argon2id for both login routes.
++New passwords need at least 12 characters; shorter ones return 400. Existing
++shorter passwords still work for login until they are changed.
+ On the first verified legacy login, PostgreSQL upgrades the master and
+ its current effective revision to Argon2id in a single transaction.
+ A stale concurrent login must retry. Dormant accounts require login
+diff --git a/src/api/routes.rs b/src/api/routes.rs
+index 5f15b73..584d367 100644
+--- a/src/api/routes.rs
++++ b/src/api/routes.rs
+@@ -198,6 +198,9 @@ pub async fn user_create(State(state): State<S>, Extension(actor): Extension<Aut
+     if let Err(error)=state.repo.require_function(&actor.0,"UserAccount",4).await {
+         return super::security::failure(error,"/api/v2/user");
+     }
++    if user.password.as_deref().is_none_or(crate::auth::password_too_short) {
++        return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user");
++    }
+     user.actor_ident=actor_ident(&state,&actor.0).await;
+     match state.repo.create_user_model(user).await {
+         Ok(created) => Json(created).into_response(),
+@@ -223,6 +226,9 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
+             return super::security::failure(e, path);
+         }
+     }
++    if crate::auth::password_too_short(&password) {
++        return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
++    }
+     match state.repo.change_password(id, &password)
+         .await
+     {
+@@ -246,6 +252,10 @@ pub async fn user_update(State(state): State<S>, Extension(actor): Extension<Aut
+     if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+         return super::security::failure(e, "/api/v2/user");
+     }
++    // An absent or empty password keeps the stored one.
++    if user.password.as_deref().is_some_and(|p| !p.is_empty() && crate::auth::password_too_short(p)) {
++        return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user");
++    }
+     match state.repo.update_user_model(user).await {
+         Ok(updated) => Json(updated).into_response(),
+         Err(e) => super::security::failure(e, "/api/v2/user"),
+diff --git a/src/auth.rs b/src/auth.rs
+index 0d83279..8fd2b15 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -17,6 +17,12 @@ use sha2::Sha256;
+ // tapi Hmac/sha2 tetap dipakai untuk PasswordHelper SHA-256.
+ type _HmacSha512 = Hmac<Sha256>;
+ 
++/// OWASP ASVS 4.0.3 V2.1.1. Applies to new passwords only, never to login.
++pub const MIN_PASSWORD_CHARS: usize = 12;
++pub fn password_too_short(password: &str) -> bool {
++    password.chars().count() < MIN_PASSWORD_CHARS
++}
++
+ /// SecurityUtil.getSecurityKey() — random HS512 key per-boot, atau key statis test.
+ #[derive(Clone)]
+ pub enum SecurityKey {
+@@ -143,6 +149,13 @@ pub fn hash_password_sha256(salt: &str, password: &str) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn minimum_password_length_counts_characters_not_bytes() {
++        assert!(password_too_short("elevenchars"));
++        assert!(!password_too_short("twelve chars"));
++        assert!(password_too_short("éééééééé"));
++    }
++
+     #[test]
+     fn sha1_matches_java() {
+         // SHA-1("password") = 5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..92c7f3a 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -101,6 +101,11 @@ impl PostgresRepo {
+                     !email.trim().is_empty() && !password.is_empty(),
+                     "bootstrap email and password must not be empty"
+                 );
++                // Only a new account is checked: a leftover variable must not stop a restart.
++                ensure!(
++                    !crate::auth::password_too_short(password) || repo.user_exists(email).await?,
++                    "bootstrap password must have at least {} characters", crate::auth::MIN_PASSWORD_CHARS
++                );
+                 if repo.bootstrap_user(email, password).await? {
+                     tracing::info!("PostgreSQL bootstrap user created");
+                 }
+@@ -175,6 +180,11 @@ impl PostgresRepo {
+         Ok(Self { pool })
+     }
+ 
++    async fn user_exists(&self, email: &str) -> Result<bool> {
++        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1)")
++            .bind(email).fetch_one(&self.pool).await?)
++    }
++
+     /// Explicit first-user bootstrap. Repeated startup never changes credentials.
+     pub async fn bootstrap_user(&self, email: &str, password: &str) -> Result<bool> {
+         ensure!(
+diff --git a/tests/contract.rs b/tests/contract.rs
+index c6f406e..2598bae 100644
+--- a/tests/contract.rs
++++ b/tests/contract.rs
+@@ -421,6 +421,25 @@ async fn missing_details_and_invalid_ids_match_spring_errors() {
+     }
+ }
+ 
++#[tokio::test]
++async fn new_passwords_need_twelve_characters_but_login_accepts_existing_ones() {
++    let h = Harness::new();
++    let user = |password: &str| format!(r#"{{"email":"new@example.test","name":"New","username":"new","password":"{password}","lifecycleEntity":{{"identActivationType":1}}}}"#);
++    for (path, body, expected) in [
++        ("/api/v2/user/change-password", r#"{"identUser":1,"newPassword":"elevenchars"}"#.to_string(), StatusCode::BAD_REQUEST),
++        ("/api/v2/user", user("elevenchars"), StatusCode::BAD_REQUEST),
++        ("/api/v2/user", user("twelve chars"), StatusCode::OK),
++        // The fixture password has eight characters and still works for login.
++        ("/api/v2/user/change-password", r#"{"identUser":1,"newPassword":"twelve chars"}"#.to_string(), StatusCode::OK),
++    ] {
++        let (status, _, _) = h.send(Request::builder().method("POST").uri(path)
++            .header(header::AUTHORIZATION, format!("Bearer {}", h.token()))
++            .header(header::CONTENT_TYPE, "application/json")
++            .body(Body::from(body)).unwrap()).await;
++        assert_eq!(status, expected, "{path}");
++    }
++}
++
+ #[tokio::test]
+ async fn json_endpoints_reject_unsupported_media_before_parsing() {
+     let h = Harness::new();
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..3716e1a 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -640,7 +640,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     .await;
+     assert_eq!(status, StatusCode::OK, "{profile}");
+     let profile_id = profile["identPermissionProfile"].as_i64().unwrap();
+-    let body = json!({"name":"Viewer","email":"viewer@example.test","username":"viewer","password":"initial",
++    let body = json!({"name":"Viewer","email":"viewer@example.test","username":"viewer","password":"initial-password",
+         "permissionProfiles":[{"xmlIdentifier":profile_id.to_string()}],"lifecycleEntity":{"activationType":{"identActivationType":1}}});
+     let (status, user) = send(&app, "POST", base, Some(&admin), &body.to_string(), jm).await;
+     assert_eq!(status, StatusCode::OK, "{user}");
+@@ -693,11 +693,11 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     assert!(after["updatedDate"].is_string());
+     for login in [false, true] {
+         let ok = if login {
+-            repo.authenticate_user_v2("viewer@example.test", "initial")
++            repo.authenticate_user_v2("viewer@example.test", "initial-password")
+                 .await
+                 .unwrap()
+         } else {
+-            repo.authenticate_user_by_email("viewer@example.test", "initial")
++            repo.authenticate_user_by_email("viewer@example.test", "initial-password")
+                 .await
+                 .unwrap()
+         };
+@@ -780,7 +780,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+         .await
+         .unwrap());
+     assert!(!repo
+-        .authenticate_user_v2("viewer@example.test", "initial")
++        .authenticate_user_v2("viewer@example.test", "initial-password")
+         .await
+         .unwrap());
+     let (_, fetched) = send(
+@@ -1284,7 +1284,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+     let admin = signed(&repo,"admin@example.test").await;
+     let jm = "application/json";
+     let user = json!({"email":"member@example.test","name":"Member","username":"member",
+-        "password":"initial","lifecycleEntity":{"identActivationType":1}});
++        "password":"initial-password","lifecycleEntity":{"identActivationType":1}});
+     let (status, created) = send(
+         &app,
+         "POST",
+@@ -1361,7 +1361,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+         "POST",
+         "/api/v2/user/change-password",
+         Some(&member),
+-        &json!({"identUser":uid,"newPassword":"changed"}).to_string(),
++        &json!({"identUser":uid,"newPassword":"changed-password"}).to_string(),
+         jm,
+     )
+     .await;
+@@ -1372,7 +1372,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+     let account = "/api/v1/akunkeuangan";
+     assert_eq!(send(&app,"GET",account,Some(&member),"",jm).await.0,StatusCode::UNAUTHORIZED);
+     let (status,login)=send(&app,"POST","/api/v1/user/loginv2",None,
+-        "email=member%40example.test&password=changed","application/x-www-form-urlencoded").await;
++        "email=member%40example.test&password=changed-password","application/x-www-form-urlencoded").await;
+     assert_eq!(status,StatusCode::OK);
+     let member=login["token"].as_str().unwrap().to_owned();
+     let cat = "/api/v1/category";

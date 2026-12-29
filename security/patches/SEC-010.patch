@@ -1,0 +1,44 @@
+diff --git a/src/util/jackson_serde.rs b/src/util/jackson_serde.rs
+index e9f13df..81172f3 100644
+--- a/src/util/jackson_serde.rs
++++ b/src/util/jackson_serde.rs
+@@ -101,12 +101,13 @@ pub fn parse_request<T: serde::de::DeserializeOwned>(body:&str)->serde_json::Res
+     fn normalize(value:&mut Value) {
+         match value {
+             Value::Object(map)=> {
+-                let mut identity=None;
++                let mut last=None;
+                 for (key,value) in map.iter_mut() {
+                     normalize(value);
+-                    if key=="id" || key=="entityIdent" {identity=Some(value.clone());}
++                    if key=="id" {last=Some("id");} else if key=="entityIdent" {last=Some("entityIdent");}
+                 }
+-                if let Some(mut identity)=identity {
++                // Move the winning value: cloning it copied the whole subtree at every level.
++                if let Some(mut identity)=last.and_then(|key|map.get_mut(key)).map(Value::take) {
+                     if identity.as_i64().map(|v|v<0).unwrap_or(false) {identity=Value::from(0);}
+                     map.remove("entityIdent"); map.insert("id".into(),identity);
+                 }
+@@ -315,6 +316,22 @@ mod tests {
+         assert_eq!(s, r#"{"t":1729160000000}"#);
+     }
+ 
++    #[test]
++    fn nested_identities_are_normalized_without_copying_each_level() {
++        let parse = |body: &str| parse_request::<Value>(body).unwrap();
++        assert_eq!(parse(r#"{"entityIdent":3,"id":-7}"#), serde_json::json!({"id":0}));
++        assert_eq!(parse(r#"{"id":3,"entityIdent":{"id":-1,"x":1}}"#), serde_json::json!({"id":{"x":1,"id":0}}));
++        // Same size and depth; only the key decides whether identity handling runs.
++        let nested = |key: &str| format!("{}[{}]{}", format!(r#"{{"{key}":"#).repeat(100), vec!["1"; 50_000].join(","), "}".repeat(100));
++        let time = |body: String| (0..3).map(|_| {
++            let start = std::time::Instant::now();
++            parse(&body);
++            start.elapsed()
++        }).min().unwrap();
++        let (plain, identity) = (time(nested("xx")), time(nested("id")));
++        assert!(identity < plain * 10, "identity {identity:?}, plain {plain:?}");
++    }
++
+     #[test]
+     fn decimal_preserves_scale() {
+         let s = serde_json::to_string(&Wrapper3 {

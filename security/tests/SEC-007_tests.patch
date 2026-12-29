@@ -1,0 +1,37 @@
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..61620ab 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -175,6 +175,32 @@ fn account(name: &str, owner: i64, id: i64, activation: i64) -> AkunKeuanganRequ
+     }
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn oversized_text_is_rejected_before_it_is_repeated_in_lists() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    repo.bootstrap_user("owner@example.test", "initial-password").await.unwrap();
++    let owner = repo.resolve_actor_ident("owner@example.test").await.unwrap().unwrap();
++    let limit = "é".repeat(4_000);
++    let created = repo.create_akun_keuangan(account(&limit, owner, 0, 1), "owner@example.test").await.unwrap();
++    assert_eq!(created["name"], limit.as_str());
++    let long = format!("{limit}x");
++    let mut request = account("Account", owner, 0, 1);
++    request.description = Some(long.clone());
++    let invalid = |error: anyhow::Error| matches!(error.downcast_ref(), Some(akunkeuangan_service::db::finance::Rejected::Invalid));
++    assert!(invalid(repo.create_akun_keuangan(request, "owner@example.test").await.unwrap_err()));
++    let id = created["id"].as_i64().unwrap();
++    let category: CategoryRequest = serde_json::from_value(json!({"category_name":long,"category_type":1,"akunKeuangan":{"id":id}})).unwrap();
++    assert!(invalid(repo.create_category(category).await.unwrap_err()));
++    for field in ["name", "description", "externalreference"] {
++        let transaction: TransaksiKeuanganRequest = serde_json::from_value(json!({"idAkunKeuangan":id,"jenis":1,"nominal":1,(field):long})).unwrap();
++        assert!(invalid(repo.create_transaksi(transaction).await.unwrap_err()), "{field}");
++    }
++    drop(repo);
++    db.finish().await;
++}
++
+ /// The benchmark owns a disposable schema and uses synthetic data only.
+ /// BENCH_TRANSACTION_COUNT allows a small before/after comparison; default is
+ /// the real 100k-row workload, never a production database.

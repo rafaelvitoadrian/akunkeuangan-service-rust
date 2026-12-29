@@ -1,0 +1,159 @@
+diff --git a/SECURITY.md b/SECURITY.md
+index 85d7ad6..c7737e8 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -40,7 +40,9 @@ always verifies with its in-memory key.
+   roles return 409. Deactivating a profile preserves its role links.
+ - UserAccount level 4 is required for user administration, role/profile
+   writes, global audit and integration reads, GET `/admin` and file upload.
+-  Users can change their own password. Upload also requires a configured
++  Users can change their own password. A `currentPassword` field is verified
++  when sent; set `REQUIRE_CURRENT_PASSWORD=true` to make it mandatory once
++  the frontend sends it (any value except `false` or empty enables it). Upload also requires a configured
+   role header. Files in the default container directory are ephemeral.
+ - GET `/admin` checks administrator access using the existing JSON keys.
+   Unsupported mutations return 405. The integration endpoint reports a
+diff --git a/compose.latest.yaml b/compose.latest.yaml
+index 3a5a4be..fa72cb8 100644
+--- a/compose.latest.yaml
++++ b/compose.latest.yaml
+@@ -32,6 +32,7 @@ services:
+       SERVER_PORT: "9091"
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
++      REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+       APP_LOG_FILE: ""
+     ports:
+diff --git a/compose.postgres.yaml b/compose.postgres.yaml
+index b8235f6..208bc80 100644
+--- a/compose.postgres.yaml
++++ b/compose.postgres.yaml
+@@ -35,6 +35,7 @@ services:
+       SERVER_PORT: "9091"
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
++      REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+       APP_LOG_FILE: ""
+     ports:
+diff --git a/compose.yaml b/compose.yaml
+index 3a5a4be..fa72cb8 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -32,6 +32,7 @@ services:
+       SERVER_PORT: "9091"
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
++      REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+       APP_LOG_FILE: ""
+     ports:
+diff --git a/src/api/routes.rs b/src/api/routes.rs
+index 5f15b73..94354a2 100644
+--- a/src/api/routes.rs
++++ b/src/api/routes.rs
+@@ -222,6 +222,8 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
+         if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+             return super::security::failure(e, path);
+         }
++    } else if let Some(response) = reject_current_password(&state, &actor.0, req.current_password.as_deref(), path).await {
++        return response;
+     }
+     match state.repo.change_password(id, &password)
+         .await
+@@ -236,6 +238,25 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
+     }
+ }
+ 
++/// A session alone must not be enough to take over the account. The password is
++/// checked whenever it is sent; REQUIRE_CURRENT_PASSWORD=true makes it mandatory.
++async fn reject_current_password(state: &S, email: &str, current: Option<&str>, path: &str) -> Option<Response> {
++    let Some(current) = current else {
++        if crate::config::require_current_password() {
++            return Some(errors::whitelabel_error(StatusCode::BAD_REQUEST, path));
++        }
++        return None;
++    };
++    if !super::login_limit::allow(email) {
++        return Some(errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, path));
++    }
++    match state.repo.login_session(email, current, true).await {
++        Ok(Some(_)) => None,
++        Ok(None) => Some(errors::whitelabel_error(StatusCode::BAD_REQUEST, path)),
++        Err(e) => Some(super::security::failure(e, path)),
++    }
++}
++
+ /// PUT /api/v2/user → 200 UserPO
+ pub async fn user_update(State(state): State<S>, Extension(actor): Extension<AuthUser>, body: String) -> Response {
+     let mut user: UsersRequest = match crate::util::jackson_serde::parse_request(&body) {
+diff --git a/src/config.rs b/src/config.rs
+index 64fe248..e09c39c 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -91,6 +91,14 @@ pub fn file_transfer() -> &'static FileTransferConfig {
+     FILE_TRANSFER.get_or_init(FileTransferConfig::from_env)
+ }
+ 
++/// REQUIRE_CURRENT_PASSWORD=true: changing your own password needs currentPassword.
++/// Off by default because existing clients do not send that field. Any value other
++/// than false turns it on, so a typo does not silently disable the check.
++pub fn require_current_password() -> bool {
++    static REQUIRED: OnceLock<bool> = OnceLock::new();
++    *REQUIRED.get_or_init(|| std::env::var("REQUIRE_CURRENT_PASSWORD").is_ok_and(|v| !matches!(v.trim(), "" | "false")))
++}
++
+ /// Inisialisasi eksplisit (dipanggil main agar env sudah final).
+ pub fn init() {
+     let _ = file_transfer();
+diff --git a/src/models.rs b/src/models.rs
+index 5246af1..9adc1f2 100644
+--- a/src/models.rs
++++ b/src/models.rs
+@@ -225,6 +225,9 @@ pub struct ChangePasswordRequest {
+     #[serde(rename = "newPassword")]
+     #[serde(default, deserialize_with = "js::optional_string")]
+     pub new_password: Option<String>,
++    #[serde(rename = "currentPassword")]
++    #[serde(default, deserialize_with = "js::optional_string", skip_serializing_if = "Option::is_none")]
++    pub current_password: Option<String>,
+ }
+ 
+ /// model/akunkeuangan/AkunKeuangan.java — POST/PUT /api/v1/akunkeuangan
+diff --git a/tests/contract.rs b/tests/contract.rs
+index c6f406e..9554812 100644
+--- a/tests/contract.rs
++++ b/tests/contract.rs
+@@ -435,6 +435,31 @@ async fn json_endpoints_reject_unsupported_media_before_parsing() {
+     }
+ }
+ 
++#[tokio::test]
++async fn change_password_verifies_the_current_password_when_it_is_sent() {
++    // A separate user, because all tests share one login window per email.
++    let email = "current@example.test";
++    let mem = db::memory::MemoryRepo::new();
++    mem.seed_user(1, email, TEST_PASSWORD, None);
++    let key = auth::SecurityKey::new(true);
++    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
++    let token = auth::generate_token(email, "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
++    let change = |body: String| h.send(Request::builder().method("POST")
++        .uri("/api/v2/user/change-password")
++        .header(header::AUTHORIZATION, format!("Bearer {token}"))
++        .header(header::CONTENT_TYPE, "application/json")
++        .body(Body::from(body)).unwrap());
++    for wrong in ["", "wrong"] {
++        let body = format!(r#"{{"identUser":1,"newPassword":"replacement-password","currentPassword":"{wrong}"}}"#);
++        assert_eq!(change(body).await.0, StatusCode::BAD_REQUEST);
++    }
++    let (status, _, _) = h.post_form("/api/v1/user/loginv2?email=current%40example.test&password=password").await;
++    assert_eq!(status, StatusCode::OK, "a rejected change must keep the password");
++    assert_eq!(change(r#"{"identUser":1,"newPassword":"replacement-password","currentPassword":"password"}"#.into()).await.0, StatusCode::OK);
++    // Existing clients do not send the field; REQUIRE_CURRENT_PASSWORD is off here.
++    assert_eq!(change(r#"{"identUser":1,"newPassword":"another-replacement"}"#.into()).await.0, StatusCode::OK);
++}
++
+ #[tokio::test]
+ async fn invalid_token_has_empty_body_and_security_headers() {
+     let h = Harness::new();

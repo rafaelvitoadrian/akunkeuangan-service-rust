@@ -1,0 +1,215 @@
+diff --git a/src/api/auth_middleware.rs b/src/api/auth_middleware.rs
+index 5ea4f54..4b04c99 100644
+--- a/src/api/auth_middleware.rs
++++ b/src/api/auth_middleware.rs
+@@ -47,13 +47,22 @@ pub async fn authenticate(
+                 Ok(_) => return crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
+                 Err(_) => return crate::api::errors::empty_body(StatusCode::SERVICE_UNAVAILABLE),
+             }
+-            req.extensions_mut().insert(AuthUser(email));
+-            next.run(req).await
++            // Resolve the actor for changes (before they run) and for denied requests.
++            let reads = req.method().is_safe();
++            if !reads { record_actor(&state, &email).await; }
++            req.extensions_mut().insert(AuthUser(email.clone()));
++            let response = next.run(req).await;
++            if reads && response.status() == StatusCode::NOT_ACCEPTABLE { record_actor(&state, &email).await; }
++            response
+         }
+         None => crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
+     }
+ }
+ 
++async fn record_actor(state: &AppState, email: &str) {
++    super::request_log::record_id("actor_id", state.repo.resolve_actor_ident(email).await.ok().flatten());
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::is_permit_all;
+diff --git a/src/api/request_log.rs b/src/api/request_log.rs
+index 9c56a5c..53736dd 100644
+--- a/src/api/request_log.rs
++++ b/src/api/request_log.rs
+@@ -2,10 +2,16 @@
+ use axum::{extract::Request, middleware::Next, response::Response};
+ use tracing::Instrument;
+ 
++/// Database IDs only: they tie an event to a person without storing an email in logs.
++pub fn record_id(field: &'static str, id: Option<i64>) {
++    if let Some(id) = id { tracing::Span::current().record(field, id); }
++}
++
+ pub async fn log_request(req: Request, next: Next) -> Response {
+     let request_id = uuid::Uuid::new_v4().to_string();
+     let span = tracing::info_span!("http", request_id = %request_id,
+-        method = %req.method(), path = req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()).unwrap_or("unmatched"));
++        method = %req.method(), path = req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()).unwrap_or("unmatched"),
++        actor_id = tracing::field::Empty, target_id = tracing::field::Empty);
+     async move {
+         let started = std::time::Instant::now();
+         tracing::info!( "request started");
+diff --git a/src/api/routes.rs b/src/api/routes.rs
+index 5f15b73..56b376d 100644
+--- a/src/api/routes.rs
++++ b/src/api/routes.rs
+@@ -48,6 +48,7 @@ pub async fn login(
+ 
+     // Both login versions use the same Argon2id store after migration.
+     if !super::login_limit::allow(email) {
++        tracing::warn!("login rejected: rate limited");
+         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
+     }
+     let authenticated = match state
+@@ -61,6 +62,8 @@ pub async fn login(
+             },
+         };
+ 
++    // Same lookup for every outcome; an unknown email leaves the field empty.
++    super::request_log::record_id("target_id", actor_ident(&state, email).await);
+     let Some(version) = authenticated else {
+         tracing::warn!("login rejected: invalid credentials");
+         return errors::login_invalid_credentials();
+@@ -114,6 +117,7 @@ pub async fn loginv2(
+     };
+ 
+     if !super::login_limit::allow(email) {
++        tracing::warn!("login rejected: rate limited");
+         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
+     }
+     let authenticated = match state.repo.login_session(email, password, true).await {
+@@ -123,6 +127,8 @@ pub async fn loginv2(
+             return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/loginv2");
+         },
+     };
++    // Same lookup for every outcome; an unknown email leaves the field empty.
++    super::request_log::record_id("target_id", actor_ident(&state, email).await);
+     let Some(version) = authenticated else {
+         tracing::warn!("login rejected: invalid credentials");
+         // Berbeda dari /login: 400 + {"response": ...}
+@@ -200,7 +206,10 @@ pub async fn user_create(State(state): State<S>, Extension(actor): Extension<Aut
+     }
+     user.actor_ident=actor_ident(&state,&actor.0).await;
+     match state.repo.create_user_model(user).await {
+-        Ok(created) => Json(created).into_response(),
++        Ok(created) => {
++            super::request_log::record_id("target_id", created["ident"].as_i64());
++            Json(created).into_response()
++        }
+         Err(e) => super::security::failure(e, "/api/v2/user"),
+     }
+ }
+@@ -212,6 +221,7 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
+         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user/change-password"),
+     };
+     let path = "/api/v2/user/change-password";
++    super::request_log::record_id("target_id", req.ident_user);
+     let (Some(id), Some(password)) = (req.ident_user, req.new_password) else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+     };
+@@ -247,7 +257,10 @@ pub async fn user_update(State(state): State<S>, Extension(actor): Extension<Aut
+         return super::security::failure(e, "/api/v2/user");
+     }
+     match state.repo.update_user_model(user).await {
+-        Ok(updated) => Json(updated).into_response(),
++        Ok(updated) => {
++            super::request_log::record_id("target_id", updated["ident"].as_i64());
++            Json(updated).into_response()
++        }
+         Err(e) => super::security::failure(e, "/api/v2/user"),
+     }
+ }
+@@ -264,6 +277,7 @@ pub async fn user_delete(State(state): State<S>, Extension(actor): Extension<Aut
+     let Ok(Path(id)) = id else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, original.0.path());
+     };
++    super::request_log::record_id("target_id", Some(id));
+     match state.repo.remove_user(&actor.0, id).await {
+         Ok(true) => (StatusCode::OK, Json(true)).into_response(),
+         Ok(false) => errors::empty_body(StatusCode::NOT_FOUND),
+diff --git a/src/api/security.rs b/src/api/security.rs
+index ba920c8..b9fd0a5 100644
+--- a/src/api/security.rs
++++ b/src/api/security.rs
+@@ -119,9 +119,20 @@ pub async fn write(
+         Ok(c) => c,
+         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, uri.0.path()),
+     };
++    let target = match &command {
++        SecurityWrite::CreateRole(_) | SecurityWrite::CreateProfile(_) => None,
++        SecurityWrite::UpdateRole(r) | SecurityWrite::DeleteRole(r) => Some(r.ident_user_role),
++        SecurityWrite::UpdateProfile(p) | SecurityWrite::DeactivateProfile(p) => Some(p.ident_permission_profile),
++    };
++    super::request_log::record_id("target_id", target);
++    let created = target.is_none();
+     match state.repo.security_write(command, &actor.0).await {
+         Ok(serde_json::Value::Null) => errors::empty_body(StatusCode::OK),
+-        Ok(value) => Json(value).into_response(),
++        Ok(value) => {
++            // Updates already recorded their target above.
++            if created { super::request_log::record_id("target_id", value["ident"].as_i64()); }
++            Json(value).into_response()
++        }
+         Err(error) => failure(error, uri.0.path()),
+     }
+ }
+diff --git a/tests/contract.rs b/tests/contract.rs
+index c6f406e..136d048 100644
+--- a/tests/contract.rs
++++ b/tests/contract.rs
+@@ -457,6 +457,55 @@ fn request_property_names_match_java_dtos() {
+     assert_eq!(user.lifecycle_entity.unwrap()["identMaster"], 1);
+ }
+ 
++/// Collect log lines written on this thread while the guard is alive. The second
++/// dispatcher stops tracing from caching "disabled" for events that parallel tests
++/// reach first on threads without a subscriber.
++fn capture_logs() -> (Arc<std::sync::Mutex<Vec<u8>>>, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
++    #[derive(Clone)]
++    struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
++    impl std::io::Write for Buffer {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            self.0.lock().unwrap().extend_from_slice(bytes);
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
++    }
++    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
++    let writer = Buffer(lines.clone());
++    let guard = tracing::subscriber::set_default(tracing_subscriber::fmt()
++        .with_ansi(false).with_writer(move || writer.clone()).finish());
++    let second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
++    (lines, (guard, second))
++}
++
++#[tokio::test]
++async fn security_events_carry_database_ids_but_no_personal_data() {
++    // A separate user, because all tests share one login window per email.
++    let email = "audited@example.test";
++    let mem = db::memory::MemoryRepo::new();
++    mem.seed_user(1, email, TEST_PASSWORD, None);
++    let key = auth::SecurityKey::new(true);
++    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
++    let token = auth::generate_token(email, "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
++    let (lines, _guard) = capture_logs();
++    let take = || String::from_utf8(std::mem::take(&mut *lines.lock().unwrap())).unwrap();
++    h.post_form("/api/v1/user/loginv2?email=audited%40example.test&password=wrong").await;
++    let failed = take();
++    assert!(failed.contains("target_id=1") && failed.contains("invalid credentials"), "{failed}");
++    h.post_form("/api/v1/user/loginv2?email=missing%40example.test&password=wrong").await;
++    let unknown = take();
++    assert!(!unknown.contains("target_id="), "{unknown}");
++    h.send(Request::builder().method("POST").uri("/api/v2/user/change-password")
++        .header(header::AUTHORIZATION, format!("Bearer {token}"))
++        .header(header::CONTENT_TYPE, "application/json")
++        .body(Body::from(r#"{"identUser":1,"newPassword":"replacement-password"}"#)).unwrap()).await;
++    let changed = take();
++    assert!(changed.contains("actor_id=1") && changed.contains("target_id=1"), "{changed}");
++    for text in [failed, unknown, changed] {
++        assert!(!text.contains("example.test") && !text.contains("wrong") && !text.contains("replacement-password"), "{text}");
++    }
++}
++
+ #[tokio::test]
+ async fn login_accepts_servlet_form_parameters() {
+     let h = Harness::new();

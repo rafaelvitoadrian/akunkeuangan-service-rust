@@ -1,0 +1,37 @@
+diff --git a/src/api/login_limit.rs b/src/api/login_limit.rs
+index 93716fa..d5d3990 100644
+--- a/src/api/login_limit.rs
++++ b/src/api/login_limit.rs
+@@ -29,6 +29,32 @@ pub fn allow(email: &str) -> bool {
+     WINDOW.lock().is_ok_and(|mut window| window.allow(email, Instant::now()))
+ }
+ 
++#[test]
++fn one_client_cannot_use_up_the_global_window() {
++    let mut window = Window::default();
++    let now = Instant::now();
++    let attacker = Some("192.0.2.1".parse().unwrap());
++    let accepted = (0..1_000).filter(|i| window.allow_from(attacker, &i.to_string(), now)).count();
++    assert_eq!(accepted, 30);
++    assert!(window.allow_from(Some("192.0.2.2".parse().unwrap()), "user", now));
++    assert!(window.allow_from(attacker, "user", now + Duration::from_secs(60)));
++}
++
++#[test]
++fn client_address_comes_from_the_nearest_proxy() {
++    let ip = |values: &[&str]| {
++        let mut headers = HeaderMap::new();
++        for value in values { headers.append("x-forwarded-for", value.parse().unwrap()); }
++        client_ip(&headers, "X-Forwarded-For").map(|ip| ip.to_string())
++    };
++    assert_eq!(ip(&["198.51.100.9, 192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["198.51.100.9", "192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["2001:db8:1:2:3:4:5:6"]).as_deref(), Some("2001:db8:1:2::"));
++    assert_eq!(ip(&["::ffff:192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["unknown"]), None);
++    assert_eq!(ip(&[]), None);
++}
++
+ #[test]
+ fn bounded_login_window() {
+     let mut window = Window::default();

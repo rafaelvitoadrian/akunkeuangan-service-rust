@@ -1,0 +1,53 @@
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..1a0f2a5 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -665,10 +665,11 @@ async fn save_account(
+     create: bool,
+ ) -> Result<Value> {
+     let input = crate::lifecycle::LifecycleRequest::from_value(&req.lifecycle_entity).map_err(|_| Rejected::Invalid)?;
+-    let lc = converted_lifecycle(conn, "AKUNKEUANGAN", &input, req.actor_ident, create).await?;
+-    if !create {
++    // Check ownership first, so another user's account looks like a missing one.
++    if !create && input.ident_entity > 0 {
+         finance::lock_account(conn, input.ident_entity, req.actor_ident.ok_or(Rejected::Invalid)?).await?;
+     }
++    let lc = converted_lifecycle(conn, "AKUNKEUANGAN", &input, req.actor_ident, create).await?;
+     let number = if create {
+         Some(crate::util::create_account_number(req.account_type).map_err(|_| Rejected::Invalid)?)
+     } else {
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..6c1d6ce 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -1269,6 +1269,30 @@ async fn postgres_http_contract_auth_validation_and_frontend_payloads() {
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn account_updates_do_not_reveal_accounts_of_other_users() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    for email in ["owner@example.test", "other@example.test"] {
++        repo.bootstrap_user(email, "initial-password").await.unwrap();
++    }
++    let owner = repo.resolve_actor_ident("owner@example.test").await.unwrap().unwrap();
++    let created = repo.create_akun_keuangan(account("Account", owner, 0, 1), "owner@example.test").await.unwrap();
++    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
++    let token = signed(&repo, "other@example.test").await;
++    for id in [created["id"].as_i64().unwrap(), 9_999_999] {
++        for activation in [1, 99] {
++            let body = json!({"name":"x","lifecycleEntity":{"identEntity":id,"activationType":{"identActivationType":activation}}}).to_string();
++            assert_eq!(send(&app, "PUT", "/api/v1/akunkeuangan", Some(&token), &body, "application/json").await.0,
++                StatusCode::NOT_FOUND, "{body}");
++        }
++    }
++    drop(app);
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "disposable PostgreSQL required"]
+ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json() {

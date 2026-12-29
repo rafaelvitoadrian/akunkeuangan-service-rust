@@ -1,0 +1,101 @@
+diff --git a/.env.postgres.example b/.env.postgres.example
+index 4aa8ca9..0f991fa 100644
+--- a/.env.postgres.example
++++ b/.env.postgres.example
+@@ -3,6 +3,9 @@ REPO_BACKEND=postgres
+ DATABASE_URL=postgres://akunkeuangan@localhost:5432/akunkeuangan
+ # A separate password can contain URL-reserved characters without encoding.
+ DATABASE_PASSWORD='change_me'
++# For a server outside this machine or private network, add ?sslmode=require (or
++# verify-full) to DATABASE_URL and set this to refuse plaintext connections.
++# DATABASE_REQUIRE_TLS=true
+ POSTGRES_AUTO_MIGRATE=true
+ # Optional initial user: only created when this email does not exist.
+ # Set your own password; remove this value after the first successful login.
+diff --git a/docs/RAILWAY.md b/docs/RAILWAY.md
+index 001d92d..cd52093 100644
+--- a/docs/RAILWAY.md
++++ b/docs/RAILWAY.md
+@@ -32,8 +32,12 @@ Deployment berjalan bergantian agar run lama tidak menimpa run baru.
+ 
+ Gunakan URL private jika PostgreSQL berada di project dan environment yang sama.
+ Untuk API dan PostgreSQL di project terpisah, simpan `DATABASE_PUBLIC_URL`
+-PostgreSQL sebagai `DATABASE_URL` di Variables service API. Gunakan TLS
+-untuk koneksi lintas project.
++PostgreSQL sebagai `DATABASE_URL` di Variables service API. Koneksi lintas
++project wajib memakai TLS: tambahkan `?sslmode=require` pada URL dan isi
++`DATABASE_REQUIRE_TLS=true` agar service menolak start tanpa TLS. Tanpa
++`sslmode`, driver dapat kembali ke koneksi tanpa enkripsi. `require` tidak
++memeriksa identitas server; gunakan `verify-full` dengan `PGSSLROOTCERT`
++bila CA dan hostname sertifikat sudah Anda pastikan cocok.
+ `DATABASE_PASSWORD` tidak perlu diisi jika password sudah ada dalam URL;
+ hapus nilai lama karena variable ini akan menimpa password dari URL.
+ Aplikasi mendengarkan `0.0.0.0` dan mengutamakan `PORT` dari Railway.
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..4795c37 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -9,7 +9,7 @@ mod finance;
+ use crate::models::*;
+ use anyhow::{anyhow, ensure, Context, Result};
+ use serde_json::{json, Value};
+-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
++use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
+ use sqlx::{ConnectOptions, PgConnection, PgPool, Row};
+ use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, str::FromStr, time::Duration};
+ 
+@@ -91,6 +91,7 @@ impl PostgresRepo {
+             Ok("false") => false,
+             _ => return Err(anyhow!("POSTGRES_AUTO_MIGRATE must be true or false")),
+         };
++        check_tls(&options, std::env::var("DATABASE_REQUIRE_TLS").ok().as_deref())?;
+         let repo = Self::connect_with_options(options, migrate).await?;
+         if let Ok(seed) = std::env::var("POSTGRES_BOOTSTRAP_USER") {
+             if !seed.is_empty() {
+@@ -214,6 +215,24 @@ impl PostgresRepo {
+     }
+ }
+ 
++/// The SQLx default (`prefer`) silently falls back to plaintext. Report it, or
++/// refuse to start with DATABASE_REQUIRE_TLS=true. Returns whether TLS is enforced.
++fn check_tls(options: &PgConnectOptions, required: Option<&str>) -> Result<bool> {
++    let required = match required {
++        None | Some("" | "false") => false,
++        Some("true") => true,
++        _ => return Err(anyhow!("DATABASE_REQUIRE_TLS must be true or false")),
++    };
++    let enforced = matches!(options.get_ssl_mode(),
++        PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull);
++    ensure!(enforced || !required,
++        "DATABASE_REQUIRE_TLS=true needs sslmode=require, verify-ca or verify-full in DATABASE_URL");
++    if !enforced {
++        tracing::warn!("PostgreSQL TLS is not enforced; set sslmode=require or stricter outside a private network");
++    }
++    Ok(enforced)
++}
++
+ // PostgreSQL timestamps retain the legacy wall-clock storage convention. The
+ // HTTP serializer remains json_shape, shared with Oracle. Monetary columns are
+ // read as TEXT so their precision is independent of any Rust floating type.
+@@ -1297,3 +1316,21 @@ impl Repository for PostgresRepo {
+         })
+     }
+ }
++
++#[cfg(test)]
++mod tls_tests {
++    use super::*;
++
++    #[test]
++    fn plaintext_fallback_is_reported_and_can_be_refused() {
++        let options = |mode: &str| PgConnectOptions::from_str(&format!("postgres://user@db.example.test/app{mode}")).unwrap();
++        for mode in ["?sslmode=disable", "?sslmode=allow", "?sslmode=prefer"] {
++            assert!(!check_tls(&options(mode), None).unwrap(), "{mode}");
++            assert!(check_tls(&options(mode), Some("true")).is_err(), "{mode}");
++        }
++        for mode in ["?sslmode=require", "?sslmode=verify-ca", "?sslmode=verify-full"] {
++            assert!(check_tls(&options(mode), Some("true")).unwrap(), "{mode}");
++        }
++        assert!(check_tls(&options("?sslmode=require"), Some("yes")).is_err());
++    }
++}

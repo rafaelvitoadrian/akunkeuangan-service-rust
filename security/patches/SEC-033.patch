@@ -1,0 +1,26 @@
+diff --git a/migrations/postgres/202612290001_unique_master_email.sql b/migrations/postgres/202612290001_unique_master_email.sql
+new file mode 100644
+index 0000000..ad0df0d
+--- /dev/null
++++ b/migrations/postgres/202612290001_unique_master_email.sql
+@@ -0,0 +1,4 @@
++-- Login requires exactly one master row per email. Enforce it in the database.
++-- This fails, and the server does not start, when duplicates already exist. Check first:
++--   SELECT email, count(*) FROM users WHERE ident_master IS NULL GROUP BY email HAVING count(*) > 1;
++CREATE UNIQUE INDEX users_master_email_key ON users(email) WHERE ident_master IS NULL;
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..c7bfbbf 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -116,8 +116,10 @@ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_
+             .fetch_one(&pool)
+             .await
+             .unwrap(),
+-        4
++        5
+     );
++    assert!(sqlx::query("INSERT INTO users(id,email) VALUES(900001,'admin@example.test')")
++        .execute(&pool).await.unwrap_err().as_database_error().unwrap().is_unique_violation());
+     sqlx::query("UPDATE _sqlx_migrations SET checksum=decode('00','hex')")
+         .execute(&pool)
+         .await

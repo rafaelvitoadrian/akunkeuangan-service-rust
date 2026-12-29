@@ -1,0 +1,159 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index b6a0385..d74dd76 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -62,7 +62,7 @@ jobs:
+       - name: PostgreSQL integration tests
+         run: cargo test --locked --no-default-features --features postgres --test postgres_repository -- --ignored
+       - name: Build runtime image
+-        run: docker build --build-arg VERSION=1.0.0 -t akunkeuangan-rs:ci .
++        run: docker build --build-arg VERSION=1.0.1 -t akunkeuangan-rs:ci .
+       - name: Check final image OS advisories
+         run: sh scripts/scan-runtime.sh akunkeuangan-rs:ci
+       - name: Smoke test final image
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 0581d0b..4b6c1d6 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,15 @@
+ # Changelog
+ 
++## 1.0.1 - Unreleased
++
++Security release. Replace every 1.0.0 deployment.
++
++- Enforce record ownership and `UserAccount` permissions on user, account,
++  category, transaction and upload endpoints.
++- Upgrade legacy password hashes to Argon2id and rotate sessions after
++  credential changes.
++- Limit login attempts and gate builds on RustSec and Trivy checks.
++
+ ## 1.0.0 - 2026-11-06
+ 
+ First prepared open-source release; public publication is a separate step.
+diff --git a/Cargo.lock b/Cargo.lock
+index de25c57..3e0324b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -19,7 +19,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "akunkeuangan_service"
+-version = "1.0.0"
++version = "1.0.1"
+ dependencies = [
+  "anyhow",
+  "argon2",
+diff --git a/Cargo.toml b/Cargo.toml
+index af205eb..d57cca0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "akunkeuangan_service"
+-version = "1.0.0"
++version = "1.0.1"
+ edition = "2021"
+ license = "MIT"
+ description = "Rust financial API with PostgreSQL and legacy HTTP contract compatibility"
+diff --git a/Dockerfile b/Dockerfile
+index 7fac5aa..c05fc85 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -16,7 +16,7 @@ COPY golden ./golden
+ RUN cargo build --locked --release --no-default-features --features postgres
+ 
+ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+-ARG VERSION=1.0.0
++ARG VERSION=1.0.1
+ ARG VCS_REF=unknown
+ ARG SOURCE=https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
+ LABEL org.opencontainers.image.title="akunkeuangan-service-rust" \
+diff --git a/Dockerfile.postgres b/Dockerfile.postgres
+index 2b191e4..f22b85b 100644
+--- a/Dockerfile.postgres
++++ b/Dockerfile.postgres
+@@ -18,7 +18,7 @@ COPY golden ./golden
+ RUN cargo build --locked --release --no-default-features --features postgres
+ 
+ FROM debian:bookworm-slim AS runtime
+-ARG VERSION=1.0.0
++ARG VERSION=1.0.1
+ ARG VCS_REF=unknown
+ ARG SOURCE=https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
+ LABEL org.opencontainers.image.title="akunkeuangan-service-rust" \
+diff --git a/README.md b/README.md
+index 5b0a3a3..165923d 100644
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # akunkeuangan-service-rust
+ 
+-Version **1.0.0**, licensed under [MIT](LICENSE).
++Version **1.0.1**, licensed under [MIT](LICENSE).
+ 
+ Public source: https://github.com/rafaelvitoadrian/akunkeuangan-service-rust.
+ Validation: [release checks](docs/RELEASE-VALIDATION.md).
+@@ -32,17 +32,15 @@ Copy-Item .env.opensource.example .env.opensource
+ docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml up -d
+ ```
+ 
+-For pinned version **1.0.0**, use the same project name and database volume:
++Do not deploy version **1.0.0** or `compose.1.0.0.yaml`. It predates the
++ownership and permission checks added in 1.0.1. Replace running 1.0.0
++instances, then review accounts, roles and password changes made on them.
+ 
+-```powershell
+-docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.1.0.0.yaml up -d
+-```
+-
+-Choose one file at a time. Do not run both stacks on port 9091. The database
++The database
+ is local to the Compose network and is not exposed on the host. Data lives
+ in a named volume; do not use `down -v` unless you intend to delete it.
+-`latest` follows default-branch/release publication. `1.0.0` is a pinned tag
+-whose immutability must be enforced in registry policy. Back up PostgreSQL
++`latest` follows default-branch/release publication. Version tags are pinned;
++their immutability must be enforced in registry policy. Back up PostgreSQL
+ before upgrades; downgrading an image does not undo schema migrations.
+ 
+ API: http://localhost:9091; readiness: http://localhost:9091/health/ready.
+diff --git a/SECURITY.md b/SECURITY.md
+index 85d7ad6..dd92522 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -1,6 +1,7 @@
+ # Security reporting
+ 
+-Version 1.0.x is the current release line. No support SLA is offered.
++Version 1.0.1 or later is supported. Version 1.0.0 lacks ownership and
++permission checks and must not be deployed. No support SLA is offered.
+ Report vulnerabilities privately using the hosting platform's confidential
+ issue/security advisory feature. If it is unavailable, ask the maintainer
+ for a private reporting channel without posting exploit details or secrets.
+diff --git a/compose.1.0.0.yaml b/compose.1.0.0.yaml
+index 213fbb5..73edeb5 100644
+--- a/compose.1.0.0.yaml
++++ b/compose.1.0.0.yaml
+@@ -1,3 +1,4 @@
++# DO NOT DEPLOY: image 1.0.0 predates the ownership and permission checks in 1.0.1.
+ # Public deployment: uses only your local .env.opensource values.
+ services:
+   postgres:
+diff --git a/docs/OPEN-SOURCE-RELEASE.md b/docs/OPEN-SOURCE-RELEASE.md
+index 2de0d4d..5eed2ab 100644
+--- a/docs/OPEN-SOURCE-RELEASE.md
++++ b/docs/OPEN-SOURCE-RELEASE.md
+@@ -72,10 +72,10 @@ path is the existing project path; replace it if publishing a new project.
+ 
+ ```sh
+ docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml up -d
+-# Or pin 1.0.0 with the same project/volume:
+-docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.1.0.0.yaml up -d
+ ```
+ 
++Do not deploy compose.1.0.0.yaml: image 1.0.0 lacks the ownership and permission checks.
++
+ Existing local build/production files are retained separately:
+ compose.yaml, compose.postgres.yaml, compose.postgres.external.yaml and
+ compose.gitlab-postgres.yaml. The public snapshot's default compose.yaml

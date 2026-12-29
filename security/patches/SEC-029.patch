@@ -1,0 +1,18 @@
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..75a6366 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -109,7 +109,12 @@ impl PostgresRepo {
+         if let Ok(email)=std::env::var("POSTGRES_BOOTSTRAP_ADMIN_EMAIL") {
+             if !email.trim().is_empty() {
+                 repo.grant_security_admin(&email).await?;
+-                tracing::info!("explicit PostgreSQL security administrator assignment ready");
++                // An inactive user, role or profile keeps the grant without effect.
++                if repo.require_function(&email, "UserAccount", 4).await.is_err() {
++                    tracing::warn!("administrator assignment has no effect: the user, role or profile is inactive");
++                } else {
++                    tracing::info!("explicit PostgreSQL security administrator assignment ready");
++                }
+             }
+         }
+         Ok(repo)

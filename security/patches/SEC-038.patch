@@ -1,0 +1,241 @@
+diff --git a/src/api/auth_middleware.rs b/src/api/auth_middleware.rs
+index 5ea4f54..43d54b0 100644
+--- a/src/api/auth_middleware.rs
++++ b/src/api/auth_middleware.rs
+@@ -45,7 +45,10 @@ pub async fn authenticate(
+             match state.repo.session_version(&email).await {
+                 Ok(Some(current)) if current == version => (),
+                 Ok(_) => return crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
+-                Err(_) => return crate::api::errors::empty_body(StatusCode::SERVICE_UNAVAILABLE),
++                Err(error) => {
++                    crate::api::errors::log_failure(&error);
++                    return crate::api::errors::empty_body(StatusCode::SERVICE_UNAVAILABLE);
++                }
+             }
+             req.extensions_mut().insert(AuthUser(email));
+             next.run(req).await
+diff --git a/src/api/errors.rs b/src/api/errors.rs
+index 2e746cf..cd7f612 100644
+--- a/src/api/errors.rs
++++ b/src/api/errors.rs
+@@ -18,6 +18,31 @@ use axum::http::StatusCode;
+ use axum::response::{IntoResponse, Response};
+ use serde_json::json;
+ 
++/// Log what an operator needs to diagnose a 500. Database messages and details can
++/// contain row values, so only the error code and schema names are recorded.
++pub fn log_failure(error: &anyhow::Error) {
++    #[cfg(feature = "postgres")]
++    if let Some(error) = error.downcast_ref::<sqlx::Error>() {
++        if let sqlx::Error::Database(db) = error {
++            tracing::error!(sqlstate = db.code().as_deref().unwrap_or("unknown"),
++                table = db.table().unwrap_or(""), constraint = db.constraint().unwrap_or(""),
++                "request operation failed: database error");
++            return;
++        }
++        let kind = match error {
++            sqlx::Error::PoolTimedOut => "pool timeout",
++            sqlx::Error::Io(_) => "connection",
++            sqlx::Error::Tls(_) => "tls",
++            sqlx::Error::RowNotFound => "row not found",
++            _ => "other",
++        };
++        tracing::error!(kind, "request operation failed: database client error");
++        return;
++    }
++    let _ = error;
++    tracing::error!("request operation failed");
++}
++
+ /// Whitelabel /error JSON ala Spring Boot:
+ /// {"timestamp":"yyyy-MM-dd'T'HH:mm:ss.SSSXXX","status":N,"error":"...","path":"..."}
+ /// (field "message" tidak muncul kecuali server.error.include-message=always)
+diff --git a/src/api/routes.rs b/src/api/routes.rs
+index 5f15b73..e25c210 100644
+--- a/src/api/routes.rs
++++ b/src/api/routes.rs
+@@ -55,8 +55,8 @@ pub async fn login(
+         .login_session(email, password, false)
+         .await {
+             Ok(value)=>value,
+-            Err(_) => {
+-                tracing::error!("request operation failed");
++            Err(error) => {
++                errors::log_failure(&error);
+                 return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/login");
+             },
+         };
+@@ -118,8 +118,8 @@ pub async fn loginv2(
+     }
+     let authenticated = match state.repo.login_session(email, password, true).await {
+         Ok(value)=>value,
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/loginv2");
+         },
+     };
+@@ -160,8 +160,8 @@ pub async fn user_get_all(State(state): State<S>,Extension(actor):Extension<Auth
+     }
+     match state.repo.fetch_all_user_models().await {
+         Ok(models) => Json(json!(models)).into_response(),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v2/user")
+         },
+     }
+@@ -182,8 +182,8 @@ pub async fn user_get_by_id(State(state): State<S>, Extension(actor): Extension<
+         Ok(Some(user)) if user["revisionState"]["deleted"] == true || !user["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
+         Ok(Some(user)) => user_response(&state,user,original.0.path()).await,
+         Ok(None) => errors::empty_body(StatusCode::OK),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("/api/v2/user/{}", id))
+         },
+     }
+@@ -299,8 +299,8 @@ pub async fn akun_get_by_id(State(state): State<S>, Extension(actor): Extension<
+         Ok(Some(akun)) if akun["idUser"] != owner || !akun["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
+         Ok(Some(akun)) => (StatusCode::OK, Json(akun)).into_response(),
+         Ok(None) => errors::empty_body(StatusCode::OK),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("/api/v1/akunkeuangan/{}", id))
+         },
+     }
+@@ -370,8 +370,8 @@ pub async fn category_lists(
+     let email = user.0;
+     match state.repo.fetch_categories(id_akun, &email).await {
+         Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "data": list, "IdAkun": id_akun }))).into_response(),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/lists")
+         },
+     }
+@@ -393,8 +393,8 @@ pub async fn category_detail(
+     match state.repo.fetch_category_detail(id_akun, id_c, &email).await {
+         Ok(Some(cat)) => (StatusCode::OK, Json(cat)).into_response(),
+         Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/category/detail"),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/detail")
+         },
+     }
+@@ -437,8 +437,8 @@ pub async fn tk_lists(
+     let email = user.0;
+     match state.repo.fetch_transaksi_list_json(id_akun, &email).await {
+         Ok(bytes) => (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/lists")
+         },
+     }
+@@ -460,8 +460,8 @@ pub async fn tk_detail(
+     match state.repo.fetch_transaksi_detail(id_akun, id_tk, &email).await {
+         Ok(Some(data)) => (StatusCode::OK, Json(serde_json::json!({ "data": data, "IdAkun": id_akun }))).into_response(),
+         Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/transaksikeuangan/detail"),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/detail")
+         },
+     }
+@@ -512,8 +512,8 @@ pub async fn integration_check(State(state): State<S>, Extension(actor): Extensi
+             )
+                 .into_response()
+         }
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/integration")
+         },
+     }
+@@ -549,8 +549,8 @@ pub async fn event_entries(
+             )
+                 .into_response()
+         }
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/event/evententries")
+         },
+     }
+diff --git a/src/api/security.rs b/src/api/security.rs
+index ba920c8..7dd2f1b 100644
+--- a/src/api/security.rs
++++ b/src/api/security.rs
+@@ -39,7 +39,7 @@ pub fn failure(error: anyhow::Error, path: &str) -> Response {
+             return errors::whitelabel_error(StatusCode::CONFLICT, path);
+         }
+     }
+-    tracing::error!("security operation failed");
++    errors::log_failure(&error);
+     errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, path)
+ }
+ async fn read(state: Arc<AppState>, actor: AuthUser, query: SecurityQuery, path: &str) -> Response {
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..21e2ac1 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -61,6 +61,46 @@ impl TestDb {
+     }
+ }
+ 
++/// Collect log lines written on this thread while the guard is alive. The second
++/// dispatcher stops tracing from caching "disabled" for events that parallel tests
++/// reach first on threads without a subscriber.
++fn capture_logs() -> (Arc<std::sync::Mutex<Vec<u8>>>, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
++    #[derive(Clone)]
++    struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
++    impl std::io::Write for Buffer {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            self.0.lock().unwrap().extend_from_slice(bytes);
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
++    }
++    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
++    let writer = Buffer(lines.clone());
++    let guard = tracing::subscriber::set_default(tracing_subscriber::fmt()
++        .with_ansi(false).with_writer(move || writer.clone()).finish());
++    let second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
++    (lines, (guard, second))
++}
++
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn database_errors_log_a_code_without_row_values() {
++    let db = TestDb::new().await;
++    let pool = db.pool().await;
++    sqlx::query("CREATE TABLE probe(email TEXT CONSTRAINT probe_email_key UNIQUE)").execute(&pool).await.unwrap();
++    let insert = "INSERT INTO probe VALUES('private@example.test')";
++    sqlx::query(insert).execute(&pool).await.unwrap();
++    let error = anyhow::Error::from(sqlx::query(insert).execute(&pool).await.unwrap_err()).context("saving");
++    let (lines, guard) = capture_logs();
++    akunkeuangan_service::api::errors::log_failure(&error);
++    drop(guard);
++    let text = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
++    assert!(text.contains("23505") && text.contains("probe_email_key"), "{text}");
++    assert!(!text.contains("private@example.test"), "{text}");
++    pool.close().await;
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_changes() {

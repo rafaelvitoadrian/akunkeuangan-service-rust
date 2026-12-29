@@ -1,0 +1,25 @@
+diff --git a/src/util/logging.rs b/src/util/logging.rs
+index 71a426f..978d89c 100644
+--- a/src/util/logging.rs
++++ b/src/util/logging.rs
+@@ -40,3 +40,20 @@ pub fn init() -> anyhow::Result<()> {
+     if let Some(path) = log_path { tracing::info!(path, "file logging enabled"); }
+     Ok(())
+ }
++
++#[cfg(all(test, unix))]
++mod tests {
++    use std::os::unix::fs::PermissionsExt;
++
++    #[test]
++    fn new_log_files_are_private_and_append_only() {
++        let path = std::env::temp_dir().join(format!("akun-log-{}", uuid::Uuid::new_v4()));
++        for line in ["a", "b"] {
++            std::io::Write::write_all(&mut super::open_log(&path).unwrap(), line.as_bytes()).unwrap();
++        }
++        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
++        let text = std::fs::read_to_string(&path).unwrap();
++        std::fs::remove_file(&path).unwrap();
++        assert_eq!((mode, text.as_str()), (0o600, "ab"));
++    }
++}

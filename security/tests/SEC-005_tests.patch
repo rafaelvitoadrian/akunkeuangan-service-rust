@@ -1,0 +1,26 @@
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..8669c61 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -1297,3 +1297,21 @@ impl Repository for PostgresRepo {
+         })
+     }
+ }
++
++#[cfg(test)]
++mod tls_tests {
++    use super::*;
++
++    #[test]
++    fn plaintext_fallback_is_reported_and_can_be_refused() {
++        let options = |mode: &str| PgConnectOptions::from_str(&format!("postgres://user@db.example.test/app{mode}")).unwrap();
++        for mode in ["?sslmode=disable", "?sslmode=allow", "?sslmode=prefer"] {
++            assert!(!check_tls(&options(mode), None).unwrap(), "{mode}");
++            assert!(check_tls(&options(mode), Some("true")).is_err(), "{mode}");
++        }
++        for mode in ["?sslmode=require", "?sslmode=verify-ca", "?sslmode=verify-full"] {
++            assert!(check_tls(&options(mode), Some("true")).unwrap(), "{mode}");
++        }
++        assert!(check_tls(&options("?sslmode=require"), Some("yes")).is_err());
++    }
++}

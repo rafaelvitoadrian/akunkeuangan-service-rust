@@ -1,0 +1,23 @@
+diff --git a/.env.postgres.example b/.env.postgres.example
+index 4aa8ca9..aa55b89 100644
+--- a/.env.postgres.example
++++ b/.env.postgres.example
+@@ -2,7 +2,8 @@
+ REPO_BACKEND=postgres
+ DATABASE_URL=postgres://akunkeuangan@localhost:5432/akunkeuangan
+ # A separate password can contain URL-reserved characters without encoding.
+-DATABASE_PASSWORD='change_me'
++# Set your own value; Compose refuses to start while POSTGRES_PASSWORD is empty.
++DATABASE_PASSWORD=
+ POSTGRES_AUTO_MIGRATE=true
+ # Optional initial user: only created when this email does not exist.
+ # Set your own password; remove this value after the first successful login.
+@@ -20,7 +21,7 @@ APP_LOG_FILE=.runtime/logs/rust-postgres.log
+ POSTGRES_DB=akunkeuangan
+ POSTGRES_USER=akunkeuangan
+ # Keep in sync with DATABASE_PASSWORD when running the Rust binary on Windows.
+-POSTGRES_PASSWORD='change_me'
++POSTGRES_PASSWORD=
+ POSTGRES_HOST_PORT=5432
+ HOST_PORT=9091
+ # Uncomment to pull the PostgreSQL variant built by GitLab:

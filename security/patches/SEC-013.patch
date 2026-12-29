@@ -1,0 +1,112 @@
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..1ce116d 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -949,6 +949,7 @@ impl Repository for PostgresRepo {
+     fn remove_user<'a>(&'a self, email: &'a str, id: i64) -> BoxFut<'a, bool> {
+         Box::pin(async move {
+             let mut tx = self.pool.begin().await?;
++            super::postgres_security::lock_admins(&mut tx).await?;
+             super::postgres_security::require_function(&mut tx, email, "UserAccount", 4).await?;
+             let Some(row) = sqlx::query("SELECT email,ident_master,ident_revisionstate,
+                 revision_effective_from IS NULL AND revision_effective_to IS NULL
+@@ -989,7 +990,9 @@ impl Repository for PostgresRepo {
+     fn update_user_model<'a>(&'a self,req:UsersRequest)->BoxFut<'a,Value> {
+         Box::pin(async move {
+             let mut tx=self.pool.begin().await?;
++            super::postgres_security::lock_admins(&mut tx).await?;
+             let raw=save_user(&mut tx,req,false).await?;
++            super::postgres_security::ensure_admin_remains(&mut tx).await?;
+             let model=super::postgres_security::assemble_user(&mut tx,raw).await?;
+             tx.commit().await?; Ok(model)
+         })
+diff --git a/src/db/postgres_security.rs b/src/db/postgres_security.rs
+index 647cde6..d2048bf 100644
+--- a/src/db/postgres_security.rs
++++ b/src/db/postgres_security.rs
+@@ -27,6 +27,24 @@ pub(super) async fn require_function(
+     Ok(())
+ }
+ 
++/// Serialize changes that can remove administrator rights (same key as the grant).
++pub(super) async fn lock_admins(conn: &mut PgConnection) -> Result<()> {
++    sqlx::query("SELECT pg_advisory_xact_lock(724891345013::bigint)").execute(conn).await?;
++    Ok(())
++}
++/// Call before commit, while holding `lock_admins`. Nobody could restore access otherwise.
++pub(super) async fn ensure_admin_remains(conn: &mut PgConnection) -> Result<()> {
++    let remains:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN useraccountpermissionprofile up ON up.user_id=u.id
++        JOIN permissionprofile_userrole pr ON pr.profile_id=up.profile_id
++        JOIN permissionprofile pp ON pp.id=up.profile_id AND (pp.deactivation_date IS NULL OR pp.deactivation_date>(now() AT TIME ZONE 'Asia/Jakarta')::date)
++        JOIN userrole r ON r.id=pr.role_id AND r.activation_status='Active'
++        JOIN userrolefunction rf ON rf.role_id=pr.role_id JOIN security_function f ON f.id=rf.function_id
++        WHERE u.ident_master IS NULL AND u.ident_activationtype=1 AND u.ident_revisionstate=1 AND f.function_name='UserAccount' AND rf.accesslevel_id>=4)")
++        .fetch_one(conn).await?;
++    if !remains { return Err(super::finance::Rejected::Conflict.into()); }
++    Ok(())
++}
++
+ async fn role(conn: &mut PgConnection, id: i64) -> Result<Value> {
+     SecurityGraph::load(conn).await?.role(id)
+ }
+@@ -287,6 +305,7 @@ impl PostgresRepo {
+         email: &str,
+     ) -> Result<Value> {
+         let mut tx = self.pool.begin().await?;
++        lock_admins(&mut tx).await?;
+         require_function(&mut tx, email, "UserAccount", 4).await?;
+         let actor = sqlx::query_scalar::<_, i64>(
+             "SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1",
+@@ -324,6 +343,7 @@ impl PostgresRepo {
+                 profile(&mut tx, id).await?
+             }
+         };
++        ensure_admin_remains(&mut tx).await?;
+         tx.commit().await?;
+         Ok(result)
+     }
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..044e203 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -902,6 +902,40 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn the_last_administrator_cannot_be_locked_out() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
++    let id = repo.resolve_actor_ident("admin@example.test").await.unwrap().unwrap();
++    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
++    let token = signed(&repo, "admin@example.test").await;
++    let model = send(&app, "GET", &format!("/api/v2/user/{id}"), Some(&token), "", "application/json").await.1;
++    let profile = model["permissionProfiles"][0]["identPermissionProfile"].as_i64().unwrap();
++    let user = |activation: i64, profiles: Value| json!({"name":"Admin","email":"admin@example.test","username":"admin@example.test",
++        "permissionProfiles":profiles,"lifecycleEntity":{"identEntity":id,"activationType":{"identActivationType":activation}}}).to_string();
++    let own = json!([{"identPermissionProfile":profile}]);
++    let form = "application/x-www-form-urlencoded";
++    let deactivate = format!("identPermissionProfile={profile}");
++    for (method, path, body, media) in [
++        ("PUT", "/api/v2/user", user(5, own.clone()), "application/json"),
++        ("PUT", "/api/v2/user", user(1, json!([])), "application/json"),
++        ("POST", "/api/v2/user/deactivate-permission-profile", deactivate.clone(), form),
++    ] {
++        assert_eq!(send(&app, method, path, Some(&token), &body, media).await.0, StatusCode::CONFLICT, "{body}");
++        repo.require_function("admin@example.test", "UserAccount", 4).await.unwrap();
++    }
++    // Ordinary edits still work, and a second administrator lifts the restriction.
++    assert_eq!(send(&app, "PUT", "/api/v2/user", Some(&token), &user(1, own.clone()), "application/json").await.0, StatusCode::OK);
++    repo.bootstrap_user("second@example.test", "initial-password").await.unwrap();
++    let token = signed(&repo, "second@example.test").await;
++    assert_eq!(send(&app, "PUT", "/api/v2/user", Some(&token), &user(5, own), "application/json").await.0, StatusCode::OK);
++    drop(app);
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn individual_permission_profiles_are_owned_cloned_and_rolled_back_atomically() {

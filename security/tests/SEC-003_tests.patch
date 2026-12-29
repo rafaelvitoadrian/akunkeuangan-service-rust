@@ -1,0 +1,111 @@
+diff --git a/src/auth.rs b/src/auth.rs
+index 0d83279..d6ca914 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -143,6 +143,13 @@ pub fn hash_password_sha256(salt: &str, password: &str) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn minimum_password_length_counts_characters_not_bytes() {
++        assert!(password_too_short("elevenchars"));
++        assert!(!password_too_short("twelve chars"));
++        assert!(password_too_short("éééééééé"));
++    }
++
+     #[test]
+     fn sha1_matches_java() {
+         // SHA-1("password") = 5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8
+diff --git a/tests/contract.rs b/tests/contract.rs
+index c6f406e..2598bae 100644
+--- a/tests/contract.rs
++++ b/tests/contract.rs
+@@ -421,6 +421,25 @@ async fn missing_details_and_invalid_ids_match_spring_errors() {
+     }
+ }
+ 
++#[tokio::test]
++async fn new_passwords_need_twelve_characters_but_login_accepts_existing_ones() {
++    let h = Harness::new();
++    let user = |password: &str| format!(r#"{{"email":"new@example.test","name":"New","username":"new","password":"{password}","lifecycleEntity":{{"identActivationType":1}}}}"#);
++    for (path, body, expected) in [
++        ("/api/v2/user/change-password", r#"{"identUser":1,"newPassword":"elevenchars"}"#.to_string(), StatusCode::BAD_REQUEST),
++        ("/api/v2/user", user("elevenchars"), StatusCode::BAD_REQUEST),
++        ("/api/v2/user", user("twelve chars"), StatusCode::OK),
++        // The fixture password has eight characters and still works for login.
++        ("/api/v2/user/change-password", r#"{"identUser":1,"newPassword":"twelve chars"}"#.to_string(), StatusCode::OK),
++    ] {
++        let (status, _, _) = h.send(Request::builder().method("POST").uri(path)
++            .header(header::AUTHORIZATION, format!("Bearer {}", h.token()))
++            .header(header::CONTENT_TYPE, "application/json")
++            .body(Body::from(body)).unwrap()).await;
++        assert_eq!(status, expected, "{path}");
++    }
++}
++
+ #[tokio::test]
+ async fn json_endpoints_reject_unsupported_media_before_parsing() {
+     let h = Harness::new();
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..3716e1a 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -640,7 +640,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     .await;
+     assert_eq!(status, StatusCode::OK, "{profile}");
+     let profile_id = profile["identPermissionProfile"].as_i64().unwrap();
+-    let body = json!({"name":"Viewer","email":"viewer@example.test","username":"viewer","password":"initial",
++    let body = json!({"name":"Viewer","email":"viewer@example.test","username":"viewer","password":"initial-password",
+         "permissionProfiles":[{"xmlIdentifier":profile_id.to_string()}],"lifecycleEntity":{"activationType":{"identActivationType":1}}});
+     let (status, user) = send(&app, "POST", base, Some(&admin), &body.to_string(), jm).await;
+     assert_eq!(status, StatusCode::OK, "{user}");
+@@ -693,11 +693,11 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     assert!(after["updatedDate"].is_string());
+     for login in [false, true] {
+         let ok = if login {
+-            repo.authenticate_user_v2("viewer@example.test", "initial")
++            repo.authenticate_user_v2("viewer@example.test", "initial-password")
+                 .await
+                 .unwrap()
+         } else {
+-            repo.authenticate_user_by_email("viewer@example.test", "initial")
++            repo.authenticate_user_by_email("viewer@example.test", "initial-password")
+                 .await
+                 .unwrap()
+         };
+@@ -780,7 +780,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+         .await
+         .unwrap());
+     assert!(!repo
+-        .authenticate_user_v2("viewer@example.test", "initial")
++        .authenticate_user_v2("viewer@example.test", "initial-password")
+         .await
+         .unwrap());
+     let (_, fetched) = send(
+@@ -1284,7 +1284,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+     let admin = signed(&repo,"admin@example.test").await;
+     let jm = "application/json";
+     let user = json!({"email":"member@example.test","name":"Member","username":"member",
+-        "password":"initial","lifecycleEntity":{"identActivationType":1}});
++        "password":"initial-password","lifecycleEntity":{"identActivationType":1}});
+     let (status, created) = send(
+         &app,
+         "POST",
+@@ -1361,7 +1361,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+         "POST",
+         "/api/v2/user/change-password",
+         Some(&member),
+-        &json!({"identUser":uid,"newPassword":"changed"}).to_string(),
++        &json!({"identUser":uid,"newPassword":"changed-password"}).to_string(),
+         jm,
+     )
+     .await;
+@@ -1372,7 +1372,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+     let account = "/api/v1/akunkeuangan";
+     assert_eq!(send(&app,"GET",account,Some(&member),"",jm).await.0,StatusCode::UNAUTHORIZED);
+     let (status,login)=send(&app,"POST","/api/v1/user/loginv2",None,
+-        "email=member%40example.test&password=changed","application/x-www-form-urlencoded").await;
++        "email=member%40example.test&password=changed-password","application/x-www-form-urlencoded").await;
+     assert_eq!(status,StatusCode::OK);
+     let member=login["token"].as_str().unwrap().to_owned();
+     let cat = "/api/v1/category";
