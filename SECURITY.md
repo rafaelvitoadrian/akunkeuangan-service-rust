@@ -57,6 +57,9 @@ always verifies with its own key, never one named by the token.
   the frontend sends it (any value except `false` or empty enables it). Own
   password changes share the login limit per email (429). Upload also requires a configured
   role header. Files are ephemeral unless `/app/uploads` is a volume, as in Compose.
+- Changing accounts, categories or transactions, including DELETE, requires level 3
+  (Initiate) on `AkunKeuangan`, `Category` or `Transaction`; otherwise 406. These
+  levels never open another user's data. Lists and reports of own data need no level.
 - GET `/admin` checks administrator access using the existing JSON keys.
   Unsupported mutations return 405. The integration endpoint reports a
   count only. External JMS delivery is outside this implementation.
