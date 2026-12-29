@@ -1,5 +1,5 @@
 //! PostgreSQL implementation of the current Java role/profile service.
-use super::postgres_impl::PostgresRepo;
+use super::postgres_impl::{audit::{self, Kind, CREATED, DELETED, UPDATED}, PostgresRepo};
 use super::postgres_security_graph::SecurityGraph;
 use crate::security::*;
 use anyhow::{ensure, Context, Result};
@@ -99,6 +99,7 @@ async fn save_role(
         .bind(&selected)
         .execute(&mut *conn)
         .await?;
+    audit::record(conn, Kind::Role, &[(if create { CREATED } else { UPDATED }, id)]).await?;
     role(conn, id).await
 }
 async fn assert_mutable(conn: &mut PgConnection, id: i64, _name: Option<&str>) -> Result<()> {
@@ -322,6 +323,7 @@ impl PostgresRepo {
                     .bind(req.ident_user_role).fetch_one(&mut *tx).await? {
                     return Err(super::finance::Rejected::Conflict.into());
                 }
+                audit::record(&mut tx, Kind::Role, &[(DELETED, req.ident_user_role)]).await?;
                 sqlx::query("DELETE FROM userrole WHERE id=$1")
                     .bind(req.ident_user_role)
                     .execute(&mut *tx)
@@ -340,6 +342,7 @@ impl PostgresRepo {
                         .bind(req.ident_permission_profile).bind(crate::util::app_now().date().to_string())
                         .fetch_one(&mut *tx).await?
                 } else { save_profile(&mut tx, req, create).await? };
+                audit::record(&mut tx, Kind::Profile, &[(if create { CREATED } else { UPDATED }, id)]).await?;
                 profile(&mut tx, id).await?
             }
         };
@@ -350,19 +353,22 @@ impl PostgresRepo {
 }
 
 pub(super) async fn grant_admin(conn: &mut PgConnection, user: i64) -> Result<()> {
+    let mut new_role=false;
     let role_id=match sqlx::query_scalar::<_,i64>("SELECT id FROM userrole WHERE shortname='AKN_SECURITY_ADMIN' AND internal ORDER BY id LIMIT 1")
         .fetch_optional(&mut *conn).await? {
-        Some(id)=>id,None=>sqlx::query_scalar("INSERT INTO userrole(shortname,name,activation_status,internal,last_update) VALUES('AKN_SECURITY_ADMIN','Security administrator','Active',true,LOCALTIMESTAMP) RETURNING id")
-            .fetch_one(&mut *conn).await?,
+        Some(id)=>id,None=>{ new_role=true; sqlx::query_scalar("INSERT INTO userrole(shortname,name,activation_status,internal,last_update) VALUES('AKN_SECURITY_ADMIN','Security administrator','Active',true,LOCALTIMESTAMP) RETURNING id")
+            .fetch_one(&mut *conn).await? },
     };
     sqlx::query("INSERT INTO userrolefunction(role_id,function_id,accesslevel_id) SELECT $1,id,4 FROM security_function WHERE function_name='UserAccount' ON CONFLICT(role_id,function_id) DO NOTHING")
         .bind(role_id).execute(&mut *conn).await?;
+    if new_role { audit::record(conn, Kind::Role, &[(CREATED, role_id)]).await?; }
     let profile_id=match sqlx::query_scalar::<_,i64>("SELECT pp.id FROM permissionprofile pp JOIN permissionprofile_userrole pr ON pr.profile_id=pp.id WHERE pp.user_id=$1 AND pr.role_id=$2 ORDER BY pp.id LIMIT 1")
         .bind(user).bind(role_id).fetch_optional(&mut *conn).await? {
         Some(id)=>id,None=>{
             let id=sqlx::query_scalar("INSERT INTO permissionprofile(name,user_id) SELECT 'AKN/'||upper(username),id FROM users WHERE id=$1 RETURNING id")
                 .bind(user).fetch_one(&mut *conn).await?;
             sqlx::query("INSERT INTO permissionprofile_userrole VALUES($1,$2)").bind(id).bind(role_id).execute(&mut *conn).await?;
+            audit::record(conn, Kind::Profile, &[(CREATED, id)]).await?;
             id
         },
     };

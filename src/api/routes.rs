@@ -66,6 +66,7 @@ pub async fn login(
 
     // Same lookup for every outcome; an unknown email leaves the field empty.
     super::request_log::record_id("target_id", actor_ident(&state, email).await);
+    audit_login(&state, email, authenticated.is_some()).await;
     let Some(version) = authenticated else {
         tracing::warn!("login rejected: invalid credentials");
         return errors::login_invalid_credentials();
@@ -91,6 +92,13 @@ pub async fn login(
             tracing::error!("request operation failed");
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/user/login")
         },
+    }
+}
+
+/// A failing audit write is logged; like the Java service it does not block login.
+async fn audit_login(state: &S, email: &str, success: bool) {
+    if let Err(error) = state.repo.record_login(email, success).await {
+        errors::log_failure(&error);
     }
 }
 
@@ -132,6 +140,7 @@ pub async fn loginv2(
     };
     // Same lookup for every outcome; an unknown email leaves the field empty.
     super::request_log::record_id("target_id", actor_ident(&state, email).await);
+    audit_login(&state, email, authenticated.is_some()).await;
     let Some(version) = authenticated else {
         tracing::warn!("login rejected: invalid credentials");
         // Berbeda dari /login: 400 + {"response": ...}
@@ -617,10 +626,49 @@ pub async fn integration_check(State(state): State<S>, Extension(actor): Extensi
 }
 
 // ---------------------------------------------------------------------------
-// AuditController — /event/evententries (auth, Gson output)
+// AuditController — /event/* (administrator, Gson output)
 // ---------------------------------------------------------------------------
 
-/// GET /event/evententries?eventId= (required) → JSON via Gson:
+/// The refusal for anyone but an administrator.
+async fn audit_denied(state: &S, actor: &AuthUser, path: &str) -> Option<Response> {
+    state.repo.require_function(&actor.0, "UserAccount", 4).await.err().map(|e| super::security::failure(e, path))
+}
+fn audit_bad_query(error: crate::audit::BadQuery, path: &str) -> Response {
+    use crate::audit::BadQuery;
+    match error {
+        BadQuery::LimitTooLarge => (StatusCode::BAD_REQUEST, Json(json!({"response": BadQuery::LIMIT_MESSAGE}))).into_response(),
+        BadQuery::Parameter(message) => errors::invalid_parameter(path, &message),
+    }
+}
+
+/// GET /event/events — events, newest first. Every filter is optional here;
+/// the Java service required all parameters to be present, possibly empty.
+pub async fn audit_events(
+    Extension(actor): Extension<AuthUser>,
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<S>,
+) -> Response {
+    let path = "/event/events";
+    if let Some(response) = audit_denied(&state, &actor, path).await { return response; }
+    let query = match crate::audit::EventQuery::parse(&params) {
+        Ok(query) => query,
+        Err(error) => return audit_bad_query(error, path),
+    };
+    match state.repo.fetch_audit_events(&query).await {
+        Ok(events) => Json(events).into_response(),
+        Err(error) => super::security::failure(error, path),
+    }
+}
+pub async fn event_entry_names(Extension(actor): Extension<AuthUser>, State(state): State<S>) -> Response {
+    if let Some(response) = audit_denied(&state, &actor, "/event/evententrynames").await { return response; }
+    Json(crate::audit::ENTRY_NAMES).into_response()
+}
+pub async fn event_types(Extension(actor): Extension<AuthUser>, State(state): State<S>) -> Response {
+    if let Some(response) = audit_denied(&state, &actor, "/event/eventtypes").await { return response; }
+    Json(crate::audit::EVENT_TYPES).into_response()
+}
+
+/// GET /event/evententries?eventId= (required) &limit= → JSON via Gson:
 /// - dateFormat "yyyy-MM-dd'T'HH:mm:ssXXX" (offset, system zone)
 /// - disableHtmlEscaping
 /// - compressedData byte[] → Gson default (array angka)
@@ -632,11 +680,14 @@ pub async fn event_entries(
     let Some(event_id) = params.get("eventId").filter(|v| !v.contains('\0')) else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/event/evententries");
     };
-    if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
-        return super::security::failure(e, "/event/evententries");
-    }
+    if let Some(response) = audit_denied(&state, &actor, "/event/evententries").await { return response; }
+    let limit = match crate::audit::parse_limit(&params) {
+        Ok(limit) => limit,
+        Err(error) => return audit_bad_query(error, "/event/evententries"),
+    };
     match state.repo.fetch_event_entries(event_id).await {
-        Ok(entries) => {
+        Ok(mut entries) => {
+            entries.truncate(limit as usize);
             // Gson menulis List kosong sebagai [], List null sebagai null
             let json_str = serde_json::to_string(&entries).unwrap_or_else(|_| "null".to_string());
             (

@@ -7,8 +7,13 @@ pub fn record_id(field: &'static str, id: Option<i64>) {
     if let Some(id) = id { tracing::Span::current().record(field, id); }
 }
 
-pub async fn log_request(req: Request, next: Next) -> Response {
+/// Shared with the audit trail, so a log line and its audit event can be matched.
+#[derive(Clone)]
+pub struct RequestId(pub String);
+
+pub async fn log_request(mut req: Request, next: Next) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
+    req.extensions_mut().insert(RequestId(request_id.clone()));
     let span = tracing::info_span!("http", request_id = %request_id,
         method = %req.method(), path = req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()).unwrap_or("unmatched"),
         actor_id = tracing::field::Empty, target_id = tracing::field::Empty);

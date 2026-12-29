@@ -5,6 +5,7 @@
 //! oleh golden fixture di golden/.
 
 pub mod api;
+pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod db;
@@ -104,7 +105,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         // IntegrationController — TERNYATA protected (pola /* butuh segmen)
         .route("/api/v1/integration", get(api::routes::integration_check))
         // AuditController
+        .route("/event/events", get(api::routes::audit_events))
         .route("/event/evententries", get(api::routes::event_entries))
+        .route("/event/evententrynames", get(api::routes::event_entry_names))
+        .route("/event/eventtypes", get(api::routes::event_types))
         // UploadController — multipart, path multi-segmen
         .route("/fileupload", post(api::upload::upload))
         .route("/fileupload/", post(api::upload::upload))

@@ -41,26 +41,35 @@ pub fn allow(email: &str) -> bool {
 /// Set the header only when a trusted proxy always overwrites it; a client could
 /// otherwise choose its own address. Unset keeps the global and email limits only.
 pub fn allow_from(headers: &HeaderMap, email: &str) -> bool {
-    static HEADER: LazyLock<Option<String>> = LazyLock::new(|| {
-        std::env::var("LOGIN_CLIENT_IP_HEADER").ok().filter(|v| !v.trim().is_empty())
-    });
-    let Some(client) = HEADER.as_deref().and_then(|name| client_ip(headers, name)) else {
+    let Some(client) = proxy_address(headers).map(client_key) else {
         return allow(email);
     };
     WINDOW.lock().is_ok_and(|mut window| window.allow_from(Some(client), email, Instant::now()))
+}
+
+/// The client address reported by the trusted proxy, if one is configured.
+pub fn proxy_address(headers: &HeaderMap) -> Option<IpAddr> {
+    static HEADER: LazyLock<Option<String>> = LazyLock::new(|| {
+        std::env::var("LOGIN_CLIENT_IP_HEADER").ok().filter(|v| !v.trim().is_empty())
+    });
+    client_ip(headers, HEADER.as_deref()?)
 }
 
 /// The nearest proxy appends the last address, so earlier ones are not trusted.
 fn client_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
     let value = headers.get_all(name.trim()).iter().next_back()?.to_str().ok()?;
     let ip: IpAddr = value.rsplit(',').next()?.trim().parse().ok()?;
-    Some(match ip {
+    Some(ip.to_canonical())
+}
+
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
         // One IPv6 customer usually controls a whole /64.
-        IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => {
+        IpAddr::V6(ip) => {
             IpAddr::V6((u128::from(ip) >> 64 << 64).into())
         }
-        ip => ip.to_canonical(),
-    })
+        ip => ip,
+    }
 }
 
 #[test]
@@ -79,7 +88,7 @@ fn client_address_comes_from_the_nearest_proxy() {
     let ip = |values: &[&str]| {
         let mut headers = HeaderMap::new();
         for value in values { headers.append("x-forwarded-for", value.parse().unwrap()); }
-        client_ip(&headers, "X-Forwarded-For").map(|ip| ip.to_string())
+        client_ip(&headers, "X-Forwarded-For").map(client_key).map(|ip| ip.to_string())
     };
     assert_eq!(ip(&["198.51.100.9, 192.0.2.1"]).as_deref(), Some("192.0.2.1"));
     assert_eq!(ip(&["198.51.100.9", "192.0.2.1"]).as_deref(), Some("192.0.2.1"));

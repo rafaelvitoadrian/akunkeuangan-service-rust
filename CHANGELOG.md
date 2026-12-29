@@ -9,6 +9,11 @@
   legacy settlement engine never settled. It stayed 0 for new accounts before.
 - `GET /api/v1/transaksikeuangan/report` returns totals per category, chart
   points and three-month averages.
+- Audit trail in the format of the Java service: every create, update and delete
+  and every login attempt is recorded and can be searched through
+  `/event/events` and `/event/evententries`. See docs/AUDIT.md. Migration
+  `202612290001` adds the `auditevent` table; images without it refuse to start
+  on a migrated database.
 
 ## 1.0.1 - Unreleased
 

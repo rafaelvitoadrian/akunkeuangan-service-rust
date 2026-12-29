@@ -156,7 +156,7 @@ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_
             .fetch_one(&pool)
             .await
             .unwrap(),
-        4
+        5
     );
     sqlx::query("UPDATE _sqlx_migrations SET checksum=decode('00','hex')")
         .execute(&pool)
@@ -1905,6 +1905,196 @@ async fn account_updates_do_not_reveal_accounts_of_other_users() {
                 StatusCode::NOT_FOUND, "{body}");
         }
     }
+    drop(app);
+    drop(repo);
+    db.finish().await;
+}
+
+/// Entries of the newest event for `path`, oldest first, as (name, entity, entry).
+async fn latest_audit(app: &Router, token: &str, path: &str) -> (Value, Vec<Value>) {
+    let jm = "application/json";
+    let (status, events) = send(app, "GET", &format!("/event/events?eventName={path}&limit=1"), Some(token), "", jm).await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    let event = events[0].clone();
+    let (status, entries) = send(app, "GET", &format!("/event/evententries?eventId={}", event["id"].as_str().unwrap()), Some(token), "", jm).await;
+    assert_eq!(status, StatusCode::OK, "{entries}");
+    let mut entries = entries.as_array().unwrap().clone();
+    entries.reverse();
+    (event, entries)
+}
+fn audit_names(entries: &[Value]) -> Vec<(&str, &str)> {
+    entries.iter().map(|e| (e["name"].as_str().unwrap(), e["entityName"].as_str().unwrap())).collect()
+}
+
+/// Every change and login must be found through the API, in the Java format,
+/// and must never contain credentials.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn changes_and_logins_are_audited_and_can_be_queried() {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    let pool = db.pool().await;
+    let email = "audit-admin@example.test";
+    repo.bootstrap_user(email, "initial-password").await.unwrap();
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let admin = signed(&repo, email).await;
+    let (jm, form) = ("application/json", "application/x-www-form-urlencoded");
+    let call = |method: &'static str, path: String, body: Value| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let body = if body.is_null() { String::new() } else { body.to_string() };
+            let (status, value) = send(&app, method, &path, Some(&admin), &body, jm).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {value}");
+            value
+        }
+    };
+
+    // Bootstrap runs outside a request.
+    let system = call("GET", "/event/events?eventType=SYSTEM_EVENT".into(), Value::Null).await;
+    assert!(!system.as_array().unwrap().is_empty());
+    assert!(system.as_array().unwrap().iter().all(|e| e["name"] == "SYSTEM" && e.get("userName").is_none()));
+
+    // Accounts: master and revision rows, as the Java persister registers them.
+    let accounts = "/api/v1/akunkeuangan";
+    call("POST", accounts.into(), json!({"name":"Dompet","description":"Tunai","accountType":1,
+        "lifecycleEntity":{"identActivationType":1}})).await;
+    let account = repo.fetch_akun_keuangan_by_email(email).await.unwrap()[0]["id"].as_i64().unwrap();
+    let (event, entries) = latest_audit(&app, &admin, accounts).await;
+    assert_eq!(event.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["id", "name", "type", "userName", "participantMainId", "timeStamp", "nanoSecondsOnTimestamp"]);
+    assert_eq!((&event["name"], &event["type"]), (&json!(accounts), &json!("WEB_REQUEST")));
+    assert_eq!((&event["userName"], &event["participantMainId"]),
+        (&json!("AKN/AUDIT-ADMIN@EXAMPLE.TEST"), &json!("AKN/AUDIT-ADMIN@EXAMPLE.TEST")));
+    assert_eq!(audit_names(&entries), [("CREATED", "AkunKeuangan"), ("CREATED", "AkunKeuangan")]);
+    let revision = entries[1]["entityId"].clone();
+    assert_eq!((&entries[0]["entityId"], &entries[0]["masterId"], &entries[0]["revisionId"]), (&json!(account), &json!(0), &revision));
+    assert_eq!((&entries[1]["masterId"], &entries[1]["revisionId"]), (&json!(account), &json!(0)));
+    let data: Value = serde_json::from_str(entries[0]["data"].as_str().unwrap()).unwrap();
+    assert_eq!((&data["name"], &data["description"], &data["saldo"]), (&json!("Dompet"), &json!("Tunai"), &json!("0")));
+    // Longer than 90 characters or not, the API returns readable data.
+    let long: Vec<(Option<String>, Option<Vec<u8>>)> = sqlx::query_as("SELECT entrydata,compressedentrydata FROM auditevententry WHERE entityname='AkunKeuangan'")
+        .fetch_all(&pool).await.unwrap();
+    assert!(long.iter().all(|(plain, packed)| plain.is_some() != packed.is_some()), "{long:?}");
+
+    let category_path = "/api/v1/category";
+    call("POST", category_path.into(), json!({"category_name":"Gaji","category_type":1,"akunKeuangan":{"id":account}})).await;
+    let category = repo.fetch_categories(account, email).await.unwrap()[0]["id"].as_i64().unwrap();
+    let (_, entries) = latest_audit(&app, &admin, category_path).await;
+    assert_eq!(audit_names(&entries), [("CREATED", "Category")]);
+    assert_eq!(serde_json::from_str::<Value>(entries[0]["data"].as_str().unwrap()).unwrap(),
+        json!({"category_name":"Gaji","category_type":"1"}));
+
+    let transactions = "/api/v1/transaksikeuangan";
+    let mut body = json!({"name":"Gaji Desember","description":"catatan ".repeat(20),"idAkunKeuangan":account,"jenis":1,
+        "nominal":150000.50,"category":{"id":category},"transactionDate":"2026-12-01T01:00:00.000Z"});
+    call("POST", transactions.into(), body.clone()).await;
+    let transaction = repo.fetch_transaksi_by_akun(account, email).await.unwrap()[0]["id"].as_i64().unwrap();
+    let (_, entries) = latest_audit(&app, &admin, transactions).await;
+    assert_eq!(audit_names(&entries), [("CREATED", "TransaksiKeuangan")]);
+    assert!(entries[0]["compressedData"].is_array(), "long data is stored compressed");
+    let data: Value = serde_json::from_str(entries[0]["data"].as_str().unwrap()).unwrap();
+    assert_eq!((&data["name"], &data["nominal"]), (&json!("Gaji Desember"), &json!("150000.5")));
+    assert!(data["transactionDate"].as_str().unwrap().ends_with(":00:00.0"), "{data}");
+    body["id"] = json!(transaction);
+    body["nominal"] = json!(90000);
+    call("PUT", transactions.into(), body.clone()).await;
+    let (_, entries) = latest_audit(&app, &admin, transactions).await;
+    assert_eq!(audit_names(&entries), [("UPDATED", "TransaksiKeuangan")]);
+
+    call("PUT", accounts.into(), json!({"name":"Dompet 2","lifecycleEntity":{"identEntity":account,"identActivationType":1}})).await;
+    let (_, entries) = latest_audit(&app, &admin, accounts).await;
+    assert_eq!(audit_names(&entries), [("CREATED", "AkunKeuangan"), ("UPDATED", "AkunKeuangan"), ("UPDATED", "AkunKeuangan")]);
+    assert_eq!((&entries[1]["entityId"], &entries[2]["entityId"]), (&revision, &json!(account)));
+    let data: Value = serde_json::from_str(entries[2]["data"].as_str().unwrap()).unwrap();
+    assert_eq!((&data["name"], &data["saldo"]), (&json!("Dompet 2"), &json!("90000")));
+
+    // A rejected change must not leave an entry.
+    let count = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM auditevententry").fetch_one(&pool);
+    let before = count().await.unwrap();
+    assert_eq!(send(&app, "DELETE", &format!("{accounts}/{account}"), Some(&admin), "", jm).await.0, StatusCode::CONFLICT);
+    body["description"] = json!("x".repeat(4_001));
+    assert_eq!(send(&app, "PUT", transactions, Some(&admin), &body.to_string(), jm).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(count().await.unwrap(), before);
+
+    // Users, password changes, roles and profiles.
+    let created = call("POST", "/api/v2/user".into(), json!({"email":"member@example.test","name":"Member","username":"member",
+        "password":"member-password","lifecycleEntity":{"identActivationType":1}})).await;
+    let member = created["ident"].as_i64().unwrap();
+    let (_, entries) = latest_audit(&app, &admin, "/api/v2/user").await;
+    assert_eq!(audit_names(&entries), [("CREATED", "User"), ("CREATED", "User")]);
+    assert_eq!(serde_json::from_str::<Value>(entries[0]["data"].as_str().unwrap()).unwrap(),
+        json!({"Name":"Member","Email":"member@example.test","Username":"member"}));
+    call("POST", "/api/v2/user/change-password".into(), json!({"identUser":member,"newPassword":"replacement-password"})).await;
+    let (_, entries) = latest_audit(&app, &admin, "/api/v2/user/change-password").await;
+    assert_eq!(audit_names(&entries), [("CREATED", "User"), ("UPDATED", "User"), ("UPDATED", "User")]);
+    let (status, role) = send(&app, "POST", "/api/v2/user/create-user-role", Some(&admin),
+        "shortname=STAFF&name=Staff&activationStatus=Active", form).await;
+    assert_eq!(status, StatusCode::OK, "{role}");
+    let (_, entries) = latest_audit(&app, &admin, "/api/v2/user/create-user-role").await;
+    assert_eq!(audit_names(&entries), [("CREATED", "UserRole")]);
+    assert_eq!(entries[0]["businessIdentifier"], "STAFF");
+
+    // Deletes.
+    for (path, id, entity) in [(transactions, transaction, "TransaksiKeuangan"), (category_path, category, "Category"),
+        (accounts, account, "AkunKeuangan"), ("/api/v2/user", member, "User")] {
+        let path = format!("{path}/{id}");
+        assert!(send(&app, "DELETE", &path, Some(&admin), "", jm).await.0.is_success(), "{path}");
+        let (_, entries) = latest_audit(&app, &admin, &path).await;
+        assert_eq!(audit_names(&entries), [("DELETED", entity)]);
+        assert_eq!((&entries[0]["data"], &entries[0]["entityId"]), (&json!("DELETED"), &json!(id)));
+    }
+
+    // Login: success, wrong password and an address without an account.
+    for (path, address, password, names, user) in [
+        ("/api/v1/user/login", "audit-admin%40example.test", "initial-password", "RESULT", Some("AKN/AUDIT-ADMIN@EXAMPLE.TEST")),
+        ("/api/v1/user/loginv2", "audit-admin%40example.test", "wrong-password", "ERROR", Some("AKN/AUDIT-ADMIN@EXAMPLE.TEST")),
+        ("/api/v1/user/loginv2", "typed-secret", "wrong-password", "ERROR", None),
+    ] {
+        send(&app, "POST", path, None, &format!("email={address}&password={password}"), form).await;
+        let (event, entries) = latest_audit(&app, &admin, path).await;
+        assert_eq!(event["name"], path);
+        assert_eq!(event.get("userName").and_then(Value::as_str), user);
+        assert_eq!(audit_names(&entries), [(names, "User")]);
+    }
+
+    // Filters. A time without an escaped "+" also works.
+    let found = |query: &'static str| call("GET", format!("/event/events?{query}"), Value::Null);
+    assert_eq!(found("entryName=DELETED").await.as_array().unwrap().len(), 4);
+    assert_eq!(found("entryName=DELETED&entityType=category&userId=audit-admin").await.as_array().unwrap().len(), 1);
+    assert_eq!(found("entryName=ERROR,RESULT&eventType=WEB_REQUEST").await.as_array().unwrap().len(), 3);
+    assert_eq!(found("entryBusinessId=STAFF").await.as_array().unwrap().len(), 1);
+    assert_eq!(found("userId=nobody").await, json!([]));
+    assert_eq!(found("to=2026-01-01T00:00:00+07:00").await, json!([]));
+    assert!(found("from=2026-01-01T00:00:00%2B07:00").await.as_array().unwrap().len() > 10);
+    // Blank parameters, as the Java client had to send them, mean "no filter".
+    assert!(found("eventId=&userId=&from=&to=&eventType=&entryName=&limit=5").await.as_array().unwrap().len() == 5);
+    for query in ["limit=x", "from=yesterday", "eventType=x", "entryName=%27%3B--"] {
+        assert_eq!(send(&app, "GET", &format!("/event/events?{query}"), Some(&admin), "", jm).await.0, StatusCode::BAD_REQUEST, "{query}");
+    }
+    let (status, body) = send(&app, "GET", "/event/events?limit=100001", Some(&admin), "", jm).await;
+    assert_eq!((status, body), (StatusCode::BAD_REQUEST,
+        json!({"response":"You can request no more than 100000 entries. Change your limit parameter."})));
+
+    // Only administrators may read the trail.
+    repo.create_user(UsersRequest { email: Some("plain@example.test".into()), name: Some("Plain".into()), username: Some("plain".into()),
+        password: Some("plain-password".into()), lifecycle_entity: Some(json!({"activationType":{"identActivationType":1}})),
+        ..Default::default() }).await.unwrap();
+    let plain = signed(&repo, "plain@example.test").await;
+    for path in ["/event/events", "/event/evententries?eventId=x", "/event/eventtypes", "/event/evententrynames"] {
+        assert_eq!(send(&app, "GET", path, Some(&plain), "", jm).await.0, StatusCode::NOT_ACCEPTABLE, "{path}");
+    }
+
+    // No credential, hash or mistyped login address anywhere in the trail.
+    let hashes: Vec<String> = sqlx::query_scalar("SELECT pwd FROM users WHERE pwd IS NOT NULL").fetch_all(&pool).await.unwrap();
+    assert!(!hashes.is_empty());
+    let ids: Vec<String> = sqlx::query_scalar("SELECT eventid FROM auditevent").fetch_all(&pool).await.unwrap();
+    let mut trail = found("limit=1000").await.to_string();
+    for id in ids { trail += &call("GET", format!("/event/evententries?eventId={id}"), Value::Null).await.to_string(); }
+    for secret in ["initial-password", "member-password", "replacement-password", "wrong-password", "plain-password", "typed-secret", "argon2"]
+        .into_iter().chain(hashes.iter().map(String::as_str)) {
+        assert!(!trail.to_lowercase().contains(&secret.to_lowercase()), "credential in audit trail");
+    }
+    pool.close().await;
     drop(app);
     drop(repo);
     db.finish().await;

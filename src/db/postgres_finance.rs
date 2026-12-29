@@ -114,8 +114,9 @@ pub(super) async fn apply(conn: &mut PgConnection, email: &str, change: Change) 
             )
             .bind(id)
             .bind(owner)
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
+            audit::record(conn, audit::Kind::Account, &[(audit::DELETED, id)]).await?;
         }
         ArchiveCategory(id) => {
             lock_child(conn, "category", id, account).await?;
@@ -126,15 +127,17 @@ pub(super) async fn apply(conn: &mut PgConnection, email: &str, change: Change) 
             }
             sqlx::query("UPDATE category SET archived_at=now() WHERE id=$1")
                 .bind(id)
-                .execute(conn)
+                .execute(&mut *conn)
                 .await?;
+            audit::record(conn, audit::Kind::Category, &[(audit::DELETED, id)]).await?;
         }
         ArchiveTransaction(id) => {
             lock_child(conn, "transaksikeuangan", id, account).await?;
             sqlx::query("UPDATE transaksikeuangan SET archived_at=now() WHERE id=$1")
                 .bind(id)
-                .execute(conn)
+                .execute(&mut *conn)
                 .await?;
+            audit::record(conn, audit::Kind::Transaction, &[(audit::DELETED, id)]).await?;
         }
     }
     Ok(json!(true))

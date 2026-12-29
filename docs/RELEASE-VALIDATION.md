@@ -38,5 +38,5 @@ The public source repository is:
 https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
 
 Limitations: this is not a full ownership, dependency-license, security or
-Git-history audit. JMS, settlement and audit writes remain deferred.
+Git-history audit. JMS and settlement remain deferred.
 The private historical tree and its fixtures were not published.
