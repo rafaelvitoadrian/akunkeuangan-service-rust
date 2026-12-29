@@ -19,7 +19,7 @@ pub(super) async fn require_function(
         JOIN userrole r ON r.id=pr.role_id AND r.activation_status='Active'
         JOIN userrolefunction rf ON rf.role_id=pr.role_id \
         JOIN security_function f ON f.id=rf.function_id \
-        WHERE u.email=$1 AND u.ident_master IS NULL AND u.ident_activationtype=1 AND u.ident_revisionstate=1 AND f.function_name=$2 AND rf.accesslevel_id >= $3)")
+        WHERE u.email=$1 AND u.ident_master IS NULL AND u.ident_activationtype=1 AND u.ident_revisionstate=1 AND lower(f.function_name)=lower($2) AND rf.accesslevel_id >= $3)")
         .bind(email).bind(function).bind(minimum).fetch_one(&mut *conn).await?;
     if !allowed {
         return Err(AccessDenied(function.into()).into());
@@ -385,8 +385,10 @@ pub(super) async fn grant_admin(conn: &mut PgConnection, user: i64) -> Result<()
         Some(id)=>id,None=>{ new_role=true; sqlx::query_scalar("INSERT INTO userrole(shortname,name,activation_status,internal,last_update) VALUES('AKN_SECURITY_ADMIN','Security administrator','Active',true,LOCALTIMESTAMP) RETURNING id")
             .fetch_one(&mut *conn).await? },
     };
-    sqlx::query("INSERT INTO userrolefunction(role_id,function_id,accesslevel_id) SELECT $1,id,4 FROM security_function WHERE function_name='UserAccount' ON CONFLICT(role_id,function_id) DO NOTHING")
-        .bind(role_id).execute(&mut *conn).await?;
+    // A new installation has no other role that could open the remaining menus.
+    // An existing role only gets back what administration needs.
+    sqlx::query("INSERT INTO userrolefunction(role_id,function_id,accesslevel_id) SELECT $1,id,4 FROM security_function WHERE $2 OR function_name='UserAccount' ON CONFLICT(role_id,function_id) DO NOTHING")
+        .bind(role_id).bind(new_role).execute(&mut *conn).await?;
     if new_role { audit::record(conn, Kind::Role, &[(CREATED, role_id)]).await?; }
     let profile_id=match sqlx::query_scalar::<_,i64>("SELECT pp.id FROM permissionprofile pp JOIN permissionprofile_userrole pr ON pr.profile_id=pp.id WHERE pp.user_id=$1 AND pr.role_id=$2
         AND (pp.deactivation_date IS NULL OR pp.deactivation_date>(now() AT TIME ZONE 'Asia/Jakarta')::date) ORDER BY pp.id LIMIT 1")

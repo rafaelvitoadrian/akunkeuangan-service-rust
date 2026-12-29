@@ -50,6 +50,8 @@ curl http://127.0.0.1:9091/health/ready
 
 Hasilnya harus `{"status":"UP"}`. Container `migrate` memang berhenti setelah selesai; ia menyiapkan tabel dan role database terbatas untuk API.
 
+Administrator pertama langsung dapat membuka semua menu. Untuk pengguna lain, buat dulu role di **Manajemen Role** dengan tingkat **Initiate** pada `AkunKeuangan`, `Category`, `Transaction`, dan `AI Chatbot`, lalu pilih role itu saat membuat pengguna. Tanpa role, pengguna bisa login tetapi tidak bisa mencatat apa pun.
+
 Setelah berhasil login, kosongkan `POSTGRES_BOOTSTRAP_USER` di `.env`, lalu jalankan lagi `docker compose up -d`.
 
 Jika `docker compose up` menjawab `denied` atau `unauthorized`, paket image masih privat. Buka halaman paketnya di GitHub, pilih **Package settings → Change visibility → Public**, atau masuk dengan token yang memiliki izin `read:packages`:

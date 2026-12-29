@@ -37,6 +37,14 @@
 - `GET /api/v1/akunkeuangan/test` also returns the user's permanent ID in the
   `X-User-Id` header. Tebby uses it to keep chat history with its owner when an
   email address is reused.
+- Migration `202612290002` registers the functions behind every menu. On a new
+  installation the first administrator receives all of them, so the web app can be
+  used and roles can be created right away. Existing functions, roles and levels
+  stay as they are. Older images refuse to start on a migrated database.
+- Behavior change: creating, changing or archiving accounts, categories and
+  transactions needs Initiate on `AkunKeuangan`, `Category` or `Transaction`, as the
+  web and mobile apps already required. Other callers get 406. Reading own data
+  is unchanged.
 
 ## 1.0.1 - Unreleased
 

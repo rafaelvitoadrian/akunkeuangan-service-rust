@@ -418,6 +418,7 @@ pub async fn akun_create(State(state): State<S>, Extension(user): Extension<Auth
         Ok(r) => r,
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/akunkeuangan"),
     };
+    if let Some(denied) = deny_change(&state, &user, "AkunKeuangan", "/api/v1/akunkeuangan").await { return denied; }
     let email = user.0;
     req.actor_ident=actor_ident(&state,&email).await;
     match state.repo.create_akun_keuangan(req, &email).await {
@@ -437,6 +438,7 @@ pub async fn akun_update(State(state): State<S>, Extension(actor): Extension<Aut
         Ok(r) => r,
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/akunkeuangan"),
     };
+    if let Some(denied) = deny_change(&state, &actor, "AkunKeuangan", "/api/v1/akunkeuangan").await { return denied; }
     req.actor_ident=actor_ident(&state,&actor.0).await;
     match state.repo.update_akun_keuangan(req).await {
         Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
@@ -770,7 +772,19 @@ async fn actor_ident(state:&S,email:&str)->Option<i64> {
 }
 
 
+/// Changing financial data needs Initiate on the matching function, like the menus of
+/// the web and mobile apps. Reading stays limited to the user's own data.
+async fn deny_change(state: &S, actor: &AuthUser, function: &str, path: &str) -> Option<Response> {
+    state.repo.require_function(&actor.0, function, 3).await.err().map(|e| super::security::failure(e, path))
+}
+
 async fn finance(state: &S, actor: &AuthUser, change: Change, path: &str) -> Response {
+    let function = match change {
+        Change::ArchiveAccount(_) => "AkunKeuangan",
+        Change::Category(..) | Change::ArchiveCategory(_) => "Category",
+        Change::Transaction(..) | Change::ArchiveTransaction(_) => "Transaction",
+    };
+    if let Some(denied) = deny_change(state, actor, function, path).await { return denied; }
     match state.repo.finance_change(&actor.0, change).await {
         Ok(value) => Json(value).into_response(),
         Err(e) => super::security::failure(e, path),

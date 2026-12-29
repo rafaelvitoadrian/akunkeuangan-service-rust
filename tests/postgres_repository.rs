@@ -156,7 +156,7 @@ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_
             .fetch_one(&pool)
             .await
             .unwrap(),
-        5
+        6
     );
     sqlx::query("UPDATE _sqlx_migrations SET checksum=decode('00','hex')")
         .execute(&pool)
@@ -1039,6 +1039,74 @@ async fn signed(repo:&PostgresRepo,email: &str) -> String {
         &repo.session_version(email).await.unwrap().unwrap(),
     )
     .unwrap()
+}
+
+/// Give one user this level on one function through a role and profile of its own.
+async fn grant(pool: &PgPool, email: &str, function: &str, level: i64) {
+    let role: i64 = sqlx::query_scalar("INSERT INTO userrole(shortname,name,activation_status,last_update) VALUES($1,$1,'Active',LOCALTIMESTAMP) RETURNING id")
+        .bind(format!("{function}_{level}")).fetch_one(pool).await.unwrap();
+    sqlx::query("INSERT INTO userrolefunction(role_id,function_id,accesslevel_id) SELECT $1,id,$3 FROM security_function WHERE function_name=$2")
+        .bind(role).bind(function).bind(level).execute(pool).await.unwrap();
+    let profile: i64 = sqlx::query_scalar("INSERT INTO permissionprofile(name) VALUES('test') RETURNING id").fetch_one(pool).await.unwrap();
+    sqlx::query("INSERT INTO permissionprofile_userrole VALUES($1,$2)").bind(profile).bind(role).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO useraccountpermissionprofile SELECT id,$2 FROM users WHERE email=$1 AND ident_master IS NULL")
+        .bind(email).bind(profile).execute(pool).await.unwrap();
+}
+
+/// Function names and levels held by the administrator role.
+async fn admin_functions(pool: &PgPool) -> Vec<(String, i64)> {
+    sqlx::query_as("SELECT f.function_name,rf.accesslevel_id FROM userrolefunction rf JOIN security_function f ON f.id=rf.function_id
+        JOIN userrole r ON r.id=rf.role_id WHERE r.shortname='AKN_SECURITY_ADMIN' ORDER BY 1").fetch_all(pool).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn the_first_administrator_can_use_and_grant_every_menu() {
+    let db = TestDb::new().await;
+    let repo = db.repo().await;
+    let pool = db.pool().await;
+    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
+    let held = admin_functions(&pool).await;
+    assert_eq!(held.len(), 14);
+    assert!(held.iter().all(|(_, level)| *level == 4));
+    for name in ["AkunKeuangan", "Category", "Transaction", "AI Chatbot", "DailySchedule", "UserRoleManagement", "UserAccount"] {
+        assert!(held.iter().any(|(held, _)| held == name), "{name}");
+    }
+    // Clients compare names without case; so does the server.
+    repo.require_function("admin@example.test", "transaction", 4).await.unwrap();
+    // Rights that were reduced later are not restored by another start-up grant.
+    sqlx::query("DELETE FROM userrolefunction rf USING security_function f WHERE f.id=rf.function_id AND f.function_name='Transaction'").execute(&pool).await.unwrap();
+    repo.grant_security_admin("admin@example.test").await.unwrap();
+    assert_eq!(admin_functions(&pool).await.len(), 13);
+    pool.close().await;
+    drop(repo);
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn registering_menus_on_an_existing_database_keeps_its_grants() {
+    let db = TestDb::new().await;
+    let pool = db.pool().await;
+    let mut old = sqlx::migrate!("./migrations/postgres");
+    old.migrations = std::borrow::Cow::Owned(old.iter().take(5).cloned().collect());
+    old.run(&pool).await.unwrap();
+    sqlx::raw_sql("INSERT INTO security_function(function_name) VALUES('transaction');
+        INSERT INTO userrole(shortname,name,activation_status,last_update,internal) VALUES
+            ('AKN_SECURITY_ADMIN','Security administrator','Active',LOCALTIMESTAMP,true),('FINANCE','Finance','Active',LOCALTIMESTAMP,false);
+        INSERT INTO userrolefunction(role_id,function_id,accesslevel_id)
+            SELECT r.id,f.id,CASE f.function_name WHEN 'transaction' THEN 2 ELSE 4 END FROM userrole r, security_function f WHERE r.internal OR f.function_name='transaction';")
+        .execute(&pool).await.unwrap();
+    let repo = db.repo().await;
+    let held = admin_functions(&pool).await;
+    // One entry per menu: the imported name is reused, with the level it already had.
+    assert_eq!(held.len(), 14);
+    assert_eq!(held.iter().filter(|(name, _)| name.eq_ignore_ascii_case("transaction")).collect::<Vec<_>>(), [&("transaction".to_string(), 2)]);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM userrolefunction rf JOIN userrole r ON r.id=rf.role_id WHERE r.shortname='FINANCE'")
+        .fetch_one(&pool).await.unwrap(), 1);
+    pool.close().await;
+    drop(repo);
+    db.finish().await;
 }
 
 #[tokio::test]
@@ -2394,6 +2462,31 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json() 
     let member=login["token"].as_str().unwrap().to_owned();
     let cat = "/api/v1/category";
     let tk = "/api/v1/transaksikeuangan";
+    // Without Initiate, own data can be read but not changed. Nothing is looked up or saved.
+    let pool = db.pool().await;
+    for level in [None, Some(2)] {
+        for function in ["AkunKeuangan", "Category", "Transaction"] {
+            if let Some(level) = level { grant(&pool, "member@example.test", function, level).await; }
+        }
+        for (method, path, body) in [
+            ("POST", account.to_string(), r#"{"name":"Test","accountType":1,"lifecycleEntity":{"identActivationType":1}}"#),
+            ("PUT", account.to_string(), r#"{"id":1,"name":"Test"}"#), ("DELETE", format!("{account}/1"), ""),
+            ("POST", cat.to_string(), r#"{"category_name":"C","category_type":1,"akunKeuangan":{"id":1}}"#),
+            ("PUT", cat.to_string(), r#"{"id":1,"category_name":"C","category_type":1,"akunKeuangan":{"id":1}}"#), ("DELETE", format!("{cat}/1"), ""),
+            ("POST", tk.to_string(), "{}"), ("PUT", tk.to_string(), "{}"), ("DELETE", format!("{tk}/1"), ""),
+        ] {
+            let (status, denied) = send(&app, method, &path, Some(&member), body, jm).await;
+            assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{method} {path}: {denied}");
+        }
+        assert_eq!(send(&app, "GET", account, Some(&member), "", jm).await.0, StatusCode::OK);
+    }
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM akunkeuangan").fetch_one(&pool).await.unwrap(), 0);
+    // Each function opens only its own data.
+    grant(&pool, "member@example.test", "Category", 3).await;
+    assert_eq!(send(&app, "POST", account, Some(&member), r#"{"name":"Test","accountType":1}"#, jm).await.0, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(send(&app, "DELETE", &format!("{cat}/1"), Some(&member), "", jm).await.0, StatusCode::NOT_FOUND);
+    for function in ["AkunKeuangan", "Transaction"] { grant(&pool, "member@example.test", function, 3).await; }
+    pool.close().await;
     let (status, a) = send(
         &app,
         "POST",
