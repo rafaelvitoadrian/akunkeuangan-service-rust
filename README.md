@@ -4,7 +4,9 @@ Version **1.0.1**, licensed under [MIT](LICENSE).
 
 Public source: https://github.com/rafaelvitoadrian/akunkeuangan-service-rust.
 Validation: [release checks](docs/RELEASE-VALIDATION.md).
-GitHub Actions tests this source; GitLab CI publishes the configured registry images.
+GitHub Actions tests this source and publishes the tested image for amd64 and
+arm64 to `ghcr.io/rafaelvitoadrian/akunkeuangan-service-rust`. GitLab CI can still
+publish to its own registry.
 GitHub Actions can also deploy to Railway after all checks pass; see the
 [Railway CI/CD setup guide](docs/RAILWAY.md).
 
@@ -25,8 +27,8 @@ settlement are deferred.
 ## Run with Docker Compose
 
 Requirements: Docker Engine/Desktop and Docker Compose v2.
-Images must first be published by the release pipeline; preparing source
-locally does not make registry tags available.
+Step-by-step server installation, HTTPS, backups and moving data from Railway
+(in Indonesian): [docs/DOCKER.md](docs/DOCKER.md).
 
 ```powershell
 Copy-Item .env.opensource.example .env.opensource
@@ -57,7 +59,8 @@ docker compose --project-name akunkeuangan --env-file .env.opensource -f compose
 ```
 
 Remove first-user/admin bootstrap variables after provisioning. Credentials
-belong in local env files or hosting secrets. Set AKUN_IMAGE_REGISTRY for your
+belong in local env files or hosting secrets. Set AKUN_IMAGE_TAG to stay on one
+version and AKUN_IMAGE_REGISTRY for your
 own registry path if publishing a new project or fork. Source and registry
 visibility are separate hosting settings.
 
