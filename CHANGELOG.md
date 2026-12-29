@@ -31,6 +31,9 @@
 - Master user emails are unique in the database. Existing duplicates only log a
   warning at startup until they are resolved.
 - Base images are pinned by digest, and the Railway CLI by checksum.
+- CI publishes the tested image for amd64 and arm64 to GitHub Packages, and the
+  Compose files use it by default. Set `AKUN_IMAGE_REGISTRY` to keep another
+  registry. Installation guide: `docs/DOCKER.md`.
 - `GET /api/v1/akunkeuangan/test` also returns the user's permanent ID in the
   `X-User-Id` header. Tebby uses it to keep chat history with its owner when an
   email address is reused.

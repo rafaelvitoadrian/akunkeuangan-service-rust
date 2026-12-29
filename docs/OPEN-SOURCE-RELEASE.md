@@ -93,7 +93,8 @@ not evidence that the project meets the program's criteria or was accepted.
 The maintainer supplied https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
 as the empty public repository. The clean snapshot is the source for its
 initial commit and v1.0.0 tag. GitHub Actions runs tests and image smoke
-validation only; it does not push to GitLab Container Registry.
+validation and publishes to GitHub Packages (see DOCKER.md); it does not push
+to GitLab Container Registry.
 
 To update the existing GitLab image tags, also review/commit the release
 changes in the private GitLab deployment repository and push the matching
