@@ -27,22 +27,34 @@ pub(super) async fn require_function(
     Ok(())
 }
 
-/// Serialize changes that can remove administrator rights (same key as the grant).
-pub(super) async fn lock_admins(conn: &mut PgConnection) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(724891345013::bigint)").execute(conn).await?;
-    Ok(())
-}
-/// Call before commit, while holding `lock_admins`. Nobody could restore access otherwise.
-pub(super) async fn ensure_admin_remains(conn: &mut PgConnection) -> Result<()> {
-    let remains:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN useraccountpermissionprofile up ON up.user_id=u.id
+/// Whether an active administrator exists. `lasting` ignores those whose rights end
+/// on a scheduled date.
+async fn admin_exists(conn: &mut PgConnection, lasting: bool) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN useraccountpermissionprofile up ON up.user_id=u.id
         JOIN permissionprofile_userrole pr ON pr.profile_id=up.profile_id
-        JOIN permissionprofile pp ON pp.id=up.profile_id AND (pp.deactivation_date IS NULL OR pp.deactivation_date>(now() AT TIME ZONE 'Asia/Jakarta')::date)
+        JOIN permissionprofile pp ON pp.id=up.profile_id AND (pp.deactivation_date IS NULL
+            OR NOT $1 AND pp.deactivation_date>(now() AT TIME ZONE 'Asia/Jakarta')::date)
         JOIN userrole r ON r.id=pr.role_id AND r.activation_status='Active'
         JOIN userrolefunction rf ON rf.role_id=pr.role_id JOIN security_function f ON f.id=rf.function_id
         WHERE u.ident_master IS NULL AND u.ident_activationtype=1 AND u.ident_revisionstate=1 AND f.function_name='UserAccount' AND rf.accesslevel_id>=4)")
-        .fetch_one(conn).await?;
-    if !remains { return Err(super::finance::Rejected::Conflict.into()); }
-    Ok(())
+        .bind(lasting).fetch_one(conn).await?)
+}
+
+/// Held while a change could remove administrator rights.
+pub(super) struct AdminLock { lasting: bool }
+
+/// Serialize changes that can remove administrator rights (same key as the grant).
+pub(super) async fn lock_admins(conn: &mut PgConnection) -> Result<AdminLock> {
+    sqlx::query("SELECT pg_advisory_xact_lock(724891345013::bigint)").execute(&mut *conn).await?;
+    Ok(AdminLock { lasting: admin_exists(conn, true).await? })
+}
+impl AdminLock {
+    /// Call before commit. Nobody could restore access otherwise, neither now nor
+    /// after the scheduled end of the last administrator's rights.
+    pub(super) async fn ensure_remain(self, conn: &mut PgConnection) -> Result<()> {
+        if !admin_exists(conn, self.lasting).await? { return Err(super::finance::Rejected::Conflict.into()); }
+        Ok(())
+    }
 }
 
 async fn role(conn: &mut PgConnection, id: i64) -> Result<Value> {
@@ -216,10 +228,17 @@ impl PostgresRepo {
     /// Explicit operator action, never an HTTP endpoint or an automatic grant
     /// to imported users. Useful for assigning the first PostgreSQL admin.
     pub async fn grant_security_admin(&self, email: &str) -> Result<()> {
+        self.grant_admin_to(email, false).await.map(|_| ())
+    }
+    /// The grant for a start-up variable that may stay set: once per user, so that
+    /// revoked rights do not return at the next start. It still works when no
+    /// administrator is left. Returns whether the rights were granted.
+    pub async fn provision_security_admin(&self, email: &str) -> Result<bool> {
+        self.grant_admin_to(email, true).await
+    }
+    async fn grant_admin_to(&self, email: &str, once: bool) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(724891345013::bigint)")
-            .execute(&mut *tx)
-            .await?;
+        lock_admins(&mut tx).await?;
         let users = sqlx::query_scalar::<_, i64>(
             "SELECT id FROM users WHERE email=$1 AND ident_master IS NULL",
         )
@@ -230,9 +249,16 @@ impl PostgresRepo {
             users.len() == 1,
             "admin email must resolve to exactly one existing master user"
         );
+        if once {
+            let marker = format!("bootstrap.admin.{}", users[0]);
+            let first = sqlx::query("INSERT INTO systemprop(propname,propvalue) SELECT $1,'granted'
+                WHERE NOT EXISTS(SELECT FROM systemprop WHERE propname=$1)")
+                .bind(marker).execute(&mut *tx).await?.rows_affected() == 1;
+            if !first && admin_exists(&mut tx, false).await? { return Ok(false); }
+        }
         grant_admin(&mut tx, users[0]).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
     pub(super) async fn security_read(&self, query: SecurityQuery, email: &str) -> Result<Value> {
         let mut conn = self.pool.acquire().await?;
@@ -306,7 +332,7 @@ impl PostgresRepo {
         email: &str,
     ) -> Result<Value> {
         let mut tx = self.pool.begin().await?;
-        lock_admins(&mut tx).await?;
+        let admins = lock_admins(&mut tx).await?;
         require_function(&mut tx, email, "UserAccount", 4).await?;
         let actor = sqlx::query_scalar::<_, i64>(
             "SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1",
@@ -346,7 +372,7 @@ impl PostgresRepo {
                 profile(&mut tx, id).await?
             }
         };
-        ensure_admin_remains(&mut tx).await?;
+        admins.ensure_remain(&mut tx).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -362,7 +388,8 @@ pub(super) async fn grant_admin(conn: &mut PgConnection, user: i64) -> Result<()
     sqlx::query("INSERT INTO userrolefunction(role_id,function_id,accesslevel_id) SELECT $1,id,4 FROM security_function WHERE function_name='UserAccount' ON CONFLICT(role_id,function_id) DO NOTHING")
         .bind(role_id).execute(&mut *conn).await?;
     if new_role { audit::record(conn, Kind::Role, &[(CREATED, role_id)]).await?; }
-    let profile_id=match sqlx::query_scalar::<_,i64>("SELECT pp.id FROM permissionprofile pp JOIN permissionprofile_userrole pr ON pr.profile_id=pp.id WHERE pp.user_id=$1 AND pr.role_id=$2 ORDER BY pp.id LIMIT 1")
+    let profile_id=match sqlx::query_scalar::<_,i64>("SELECT pp.id FROM permissionprofile pp JOIN permissionprofile_userrole pr ON pr.profile_id=pp.id WHERE pp.user_id=$1 AND pr.role_id=$2
+        AND (pp.deactivation_date IS NULL OR pp.deactivation_date>(now() AT TIME ZONE 'Asia/Jakarta')::date) ORDER BY pp.id LIMIT 1")
         .bind(user).bind(role_id).fetch_optional(&mut *conn).await? {
         Some(id)=>id,None=>{
             let id=sqlx::query_scalar("INSERT INTO permissionprofile(name,user_id) SELECT 'AKN/'||upper(username),id FROM users WHERE id=$1 RETURNING id")

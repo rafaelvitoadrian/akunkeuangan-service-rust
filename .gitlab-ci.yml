@@ -24,9 +24,9 @@ cache:
 
 postgres-tests:
   stage: test
-  image: rust:1.99.1-bookworm
+  image: rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
   services:
-    - name: postgres:17-alpine
+    - name: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
       alias: postgres
   variables:
     POSTGRES_DB: akunkeuangan_ci
@@ -50,9 +50,9 @@ postgres-tests:
 
 postgres-image:
   stage: image
-  image: docker:28.1.1-cli
+  image: docker:28.1.1-cli@sha256:f4ca5cab1815946d04c814d564828af0869c2fc23a7ef014d07cab1694d93cae
   services:
-    - name: docker:28.1.1-dind
+    - name: docker:28.1.1-dind@sha256:eceba5b0fc2fcf83a74c298391c2ed9e1adbdaf04ee173611bd6282ec973e7ba
       alias: docker
   variables:
     DOCKER_HOST: tcp://docker:2376

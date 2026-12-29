@@ -24,7 +24,7 @@ trap 'exit 1' HUP INT TERM
 docker network create "$network" >/dev/null
 docker run -d --name "$db" --network "$network" \
     -e POSTGRES_DB=smoke -e POSTGRES_USER=smoke \
-    -e POSTGRES_PASSWORD=isolated_smoke_password postgres:17-alpine >/dev/null
+    -e POSTGRES_PASSWORD=isolated_smoke_password postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325 >/dev/null
 attempt=0
 until docker exec "$db" pg_isready -U smoke -d smoke >/dev/null 2>&1; do
     attempt=$((attempt + 1))

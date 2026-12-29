@@ -176,21 +176,27 @@ async fn password_hashing_does_not_hold_pool_connections() {
     let repo = Arc::new(db.repo().await);
     repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
     let id = repo.resolve_actor_ident("admin@example.test").await.unwrap().unwrap();
-    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let changes: Vec<_> = (0..24).map(|_| {
-        let (repo, done) = (repo.clone(), done.clone());
-        tokio::spawn(async move {
-            repo.change_password(id, "replacement-password").await.unwrap();
-            done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        })
-    }).collect();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    // The pool has 15 connections. Hashing inside the transaction made this read
-    // wait behind every change that was already queued.
-    repo.fetch_user_by_id(id).await.unwrap().unwrap();
-    let finished = done.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(finished < 8, "read waited for {finished} password changes");
-    for change in changes { change.await.unwrap(); }
+    for create in [false, true] {
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let changes: Vec<_> = (0..24).map(|n| {
+            let (repo, done) = (repo.clone(), done.clone());
+            tokio::spawn(async move {
+                if !create {
+                    repo.change_password(id, "replacement-password").await.unwrap();
+                } else {
+                    repo.create_user_model(new_user(&format!("user{n}@example.test"))).await.unwrap();
+                }
+                done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }).collect();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The pool has 15 connections. Hashing inside the transaction made this read
+        // wait behind every change that was already queued.
+        repo.fetch_user_by_id(id).await.unwrap().unwrap();
+        let finished = done.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(finished < 8, "read waited for {finished} password hashes");
+        for change in changes { change.await.unwrap(); }
+    }
     drop(repo);
     db.finish().await;
 }
@@ -245,6 +251,11 @@ async fn a_renamed_first_administrator_is_not_bootstrapped_again() {
     assert!(repo.bootstrap_user("recovery@example.test", "initial-password").await.unwrap());
     drop(repo);
     db.finish().await;
+}
+
+fn new_user(email: &str) -> UsersRequest {
+    serde_json::from_value(json!({"name":"User","email":email,"username":email,"password":"initial-password",
+        "lifecycleEntity":{"activationType":{"identActivationType":1}}})).unwrap()
 }
 
 fn account(name: &str, owner: i64, id: i64, activation: i64) -> AkunKeuanganRequest {
@@ -1454,13 +1465,188 @@ async fn the_last_administrator_cannot_be_locked_out() {
         assert_eq!(send(&app, method, path, Some(&token), &body, media).await.0, StatusCode::CONFLICT, "{body}");
         repo.require_function("admin@example.test", "UserAccount", 4).await.unwrap();
     }
+    // Rights that end on a later date would lock everyone out on that date.
+    let role = &model["permissionProfiles"][0]["userRoles"][0]["identUserRole"];
+    let schedule = format!("identPermissionProfile={profile}&name=Admin&deactivationDate=2999-01-01&userRoles[0].identUserRole={role}");
+    let schedule = |token: String| {
+        let (app, schedule) = (app.clone(), schedule.clone());
+        async move { send(&app, "PUT", "/api/v2/user/update-permission-profile", Some(&token), &schedule, form).await }
+    };
+    assert_eq!(schedule(token.clone()).await.0, StatusCode::CONFLICT);
     // Ordinary edits still work, and a second administrator lifts the restriction.
     assert_eq!(send(&app, "PUT", "/api/v2/user", Some(&token), &user(1, own.clone()), "application/json").await.0, StatusCode::OK);
     repo.bootstrap_user("second@example.test", "initial-password").await.unwrap();
     let token = signed(&repo, "second@example.test").await;
+    let (status, scheduled) = schedule(token.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{scheduled}");
     assert_eq!(send(&app, "PUT", "/api/v2/user", Some(&token), &user(5, own), "application/json").await.0, StatusCode::OK);
     drop(app);
     drop(repo);
+    db.finish().await;
+}
+
+/// POSTGRES_BOOTSTRAP_ADMIN_EMAIL often stays set; rights that were taken away
+/// must not return at the next start, unless nobody else could restore access.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn a_start_up_grant_happens_once_but_still_recovers_a_lost_administrator() {
+    let db = TestDb::new().await;
+    let repo = db.repo().await;
+    let pool = db.pool().await;
+    let email = "operator@example.test";
+    repo.create_user_model(new_user(email)).await.unwrap();
+    assert!(repo.provision_security_admin(email).await.unwrap());
+    repo.require_function(email, "UserAccount", 4).await.unwrap();
+    repo.bootstrap_user("second@example.test", "initial-password").await.unwrap();
+    let id = repo.resolve_actor_ident(email).await.unwrap().unwrap();
+    sqlx::query("DELETE FROM useraccountpermissionprofile WHERE user_id=$1").bind(id).execute(&pool).await.unwrap();
+    assert!(!repo.provision_security_admin(email).await.unwrap());
+    assert!(repo.require_function(email, "UserAccount", 4).await.is_err());
+    // Also when the profiles themselves have expired.
+    sqlx::query("UPDATE permissionprofile SET deactivation_date='2000-01-01'").execute(&pool).await.unwrap();
+    assert!(repo.provision_security_admin(email).await.unwrap());
+    repo.require_function(email, "UserAccount", 4).await.unwrap();
+    pool.close().await;
+    drop(repo);
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn duplicate_emails_do_not_stop_the_service_and_are_refused_once_resolved() {
+    let db = TestDb::new().await;
+    let repo = db.repo().await;
+    let pool = db.pool().await;
+    let insert = "INSERT INTO users(name,email,username,ident_activationtype,ident_revisionstate) VALUES('Twin','twin@example.test','twin',1,1) RETURNING id";
+    let first: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await.unwrap();
+    assert!(sqlx::query_scalar::<_, i64>(insert).fetch_one(&pool).await.is_err());
+    // Databases imported before the index existed can hold duplicates.
+    sqlx::query("DROP INDEX users_master_email_key").execute(&pool).await.unwrap();
+    sqlx::query_scalar::<_, i64>(insert).fetch_one(&pool).await.unwrap();
+    let (lines, guard) = capture_logs();
+    let second = db.repo().await;
+    drop(guard);
+    let text = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("duplicates=1") && !text.contains("twin@example.test"), "{text}");
+    sqlx::query("DELETE FROM users WHERE id=$1").bind(first).execute(&pool).await.unwrap();
+    let third = db.repo().await;
+    assert!(sqlx::query_scalar::<_, i64>(insert).fetch_one(&pool).await.is_err());
+    pool.close().await;
+    drop((repo, second, third));
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn logout_ends_every_session_of_that_user_only() {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    for email in ["leaving@example.test", "staying@example.test"] {
+        repo.bootstrap_user(email, "initial-password").await.unwrap();
+    }
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let (phone, laptop) = (signed(&repo, "leaving@example.test").await, signed(&repo, "leaving@example.test").await);
+    let other = signed(&repo, "staying@example.test").await;
+    let (path, jm) = ("/api/v1/user/logout", "application/json");
+    assert_eq!(send(&app, "POST", path, None, "", jm).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, "POST", path, Some(&phone), "", jm).await, (StatusCode::OK, json!(true)));
+    for (token, expected) in [(&phone, StatusCode::UNAUTHORIZED), (&laptop, StatusCode::UNAUTHORIZED), (&other, StatusCode::OK)] {
+        assert_eq!(send(&app, "GET", "/api/v1/akunkeuangan", Some(token), "", jm).await.0, expected);
+    }
+    let again = signed(&repo, "leaving@example.test").await;
+    assert_eq!(send(&app, "GET", "/api/v1/akunkeuangan", Some(&again), "", jm).await.0, StatusCode::OK);
+    let (event, entries) = latest_audit(&app, &other, path).await;
+    assert_eq!(event["userName"], "AKN/LEAVING@EXAMPLE.TEST");
+    assert_eq!((audit_names(&entries), &entries[0]["data"]), (vec![("RESULT", "User")], &json!("Logout")));
+    drop(app);
+    drop(repo);
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn users_do_not_see_which_administrator_changed_their_record() {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let admin = signed(&repo, "admin@example.test").await;
+    let jm = "application/json";
+    let body = json!({"name":"Member","email":"member@example.test","username":"member","password":"initial-password",
+        "lifecycleEntity":{"activationType":{"identActivationType":1}}}).to_string();
+    let (status, created) = send(&app, "POST", "/api/v2/user", Some(&admin), &body, jm).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let path = format!("/api/v2/user/{}", created["ident"]);
+    let member = signed(&repo, "member@example.test").await;
+    let (_, seen) = send(&app, "GET", &path, Some(&member), "", jm).await;
+    assert_eq!(seen["email"], "member@example.test");
+    assert!(seen["lifecycleEntity"]["lastUpdateUser"].is_null(), "{seen}");
+    let (_, seen) = send(&app, "GET", &path, Some(&admin), "", jm).await;
+    assert_eq!(seen["lifecycleEntity"]["lastUpdateUser"]["email"], "admin@example.test");
+    drop(app);
+    drop(repo);
+    db.finish().await;
+}
+
+/// The service must work with a role that cannot change the schema, read the
+/// migration history or rewrite the audit trail.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn the_service_runs_with_a_restricted_database_role() {
+    let db = TestDb::new().await;
+    let owner = db.repo().await;
+    let role = format!("app_{}", uuid::Uuid::new_v4().simple());
+    // Neither the owner itself nor an existing administrative role is taken over.
+    let current: String = sqlx::query_scalar("SELECT current_user::text").fetch_one(&db.admin).await.unwrap();
+    sqlx::query(&format!("CREATE ROLE {role} CREATEROLE")).execute(&db.admin).await.unwrap();
+    for refused in [&current, &role] {
+        assert!(owner.provision_runtime_role(refused, "isolated-password").await.is_err(), "{refused}");
+    }
+    sqlx::query(&format!("DROP ROLE {role}")).execute(&db.admin).await.unwrap();
+    // Repeatable, and values are quoted.
+    for password in ["first", "it's \\ \"quoted\" %L"] {
+        owner.provision_runtime_role(&role, password).await.unwrap();
+    }
+    let options = db.options.clone().username(&role).password("it's \\ \"quoted\" %L");
+    let repo = Arc::new(PostgresRepo::connect_with_options(options.clone(), false).await.unwrap());
+    let email = "admin@example.test";
+    repo.bootstrap_user(email, "initial-password").await.unwrap();
+    assert!(repo.login_session(email, "initial-password", true).await.unwrap().is_some());
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let token = signed(&repo, email).await;
+    let (accounts, categories, transactions, jm) = ("/api/v1/akunkeuangan", "/api/v1/category", "/api/v1/transaksikeuangan", "application/json");
+    let post = |path: &'static str, body: Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let (status, value) = send(&app, "POST", path, Some(&token), &body.to_string(), jm).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {value}");
+        }
+    };
+    post(accounts, json!({"name":"Dompet","description":"Tunai","accountType":1,"lifecycleEntity":{"identActivationType":1}})).await;
+    let account = repo.fetch_akun_keuangan_by_email(email).await.unwrap()[0]["id"].as_i64().unwrap();
+    post(categories, json!({"category_name":"Gaji","category_type":1,"akunKeuangan":{"id":account}})).await;
+    let category = repo.fetch_categories(account, email).await.unwrap()[0]["id"].as_i64().unwrap();
+    post(transactions, json!({"name":"Gaji","description":"-","idAkunKeuangan":account,"jenis":1,"nominal":1000,
+        "category":{"id":category},"transactionDate":"2026-12-01T01:00:00.000Z"})).await;
+    let (_, list) = send(&app, "GET", &format!("{transactions}/lists?idAkun={account}"), Some(&token), "", jm).await;
+    let id = list["data"][0]["id"].as_i64().unwrap_or_else(|| panic!("{list}"));
+    for path in [format!("{transactions}/{id}"), format!("{categories}/{category}"), format!("{accounts}/{account}")] {
+        let (status, value) = send(&app, "DELETE", &path, Some(&token), "", jm).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {value}");
+    }
+    assert_eq!(send(&app, "GET", "/event/events", Some(&token), "", jm).await.0, StatusCode::OK);
+    let pool = PgPool::connect_with(options).await.unwrap();
+    for statement in ["CREATE TABLE extra(id int)", "DROP TABLE users", "SELECT 1 FROM _sqlx_migrations",
+        "DELETE FROM auditevent", "UPDATE auditevententry SET entrydata='x'", "CREATE ROLE another"] {
+        let error = sqlx::query(statement).execute(&pool).await.unwrap_err();
+        assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("42501"), "{statement}: {error}");
+    }
+    pool.close().await;
+    drop(app);
+    drop(repo);
+    sqlx::query(&format!("DROP OWNED BY {role}")).execute(&db.admin).await.unwrap();
+    sqlx::query(&format!("DROP ROLE {role}")).execute(&db.admin).await.unwrap();
+    drop(owner);
     db.finish().await;
 }
 

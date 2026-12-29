@@ -16,6 +16,21 @@
   on a migrated database.
 - `JWT_SIGNING_KEY` keeps sessions valid across restarts and replicas. Without it
   the key stays random per start. See docs/RAILWAY.md.
+- `POST /api/v1/user/logout` ends all sessions of the signed-in user, on every
+  device.
+- Breaking for Compose: `POSTGRES_APP_PASSWORD` is required. A one-shot `migrate`
+  service uses the owner's credentials; the API connects with a restricted role.
+  Existing volumes are upgraded in place. Uploads now have their own volume.
+- `akunkeuangan_service migrate` updates the schema and the `POSTGRES_APP_USER`
+  role, then exits.
+- Behavior changes: scheduling the end of the last administrator's rights returns
+  409; `POSTGRES_BOOTSTRAP_ADMIN_EMAIL` grants rights once per user; own password
+  changes share the login limit of 10 per minute; `lastUpdateUser` is null for
+  users without the View level; backends other than PostgreSQL listen on
+  127.0.0.1 unless `ALLOW_UNCHECKED_BACKEND=true`.
+- Master user emails are unique in the database. Existing duplicates only log a
+  warning at startup until they are resolved.
+- Base images are pinned by digest, and the Railway CLI by checksum.
 
 ## 1.0.1 - Unreleased
 

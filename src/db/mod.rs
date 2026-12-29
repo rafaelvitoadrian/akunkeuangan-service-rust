@@ -50,6 +50,10 @@ pub trait Repository: Send + Sync {
             if authenticated { self.session_version(email).await } else { Ok(None) }
         })
     }
+    /// Invalidate every token of this user, on all devices.
+    fn end_sessions<'a>(&'a self, _email: &'a str) -> RepoFuture<'a, ()> {
+        Box::pin(async { anyhow::bail!("ending sessions requires PostgreSQL") })
+    }
     fn finance_change<'a>(&'a self, _email: &'a str, change: finance::Change) -> RepoFuture<'a, Value> {
         use finance::Change::*;
         Box::pin(async move {

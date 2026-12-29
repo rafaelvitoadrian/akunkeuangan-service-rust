@@ -8,12 +8,15 @@ use std::sync::Arc;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut env_file = std::env::var_os("APP_ENV_FILE").map(std::path::PathBuf::from);
+    let mut migrate = false;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
-            println!("akunkeuangan_service [--env-file PATH]\nLoads .env in the current directory by default. Process environment overrides file values.\nOracle: cargo build --locked --features oracle\nPostgreSQL with startup migrations: cargo build --locked --features postgres");
+            println!("akunkeuangan_service [--env-file PATH] [migrate]\nmigrate: update the PostgreSQL schema and the POSTGRES_APP_USER role, then exit.\nLoads .env in the current directory by default. Process environment overrides file values.\nOracle: cargo build --locked --features oracle\nPostgreSQL with startup migrations: cargo build --locked --features postgres");
             return Ok(());
         } else if arg == "--env-file" {
             env_file = Some(args.next().context("--env-file requires a path")?.into());
+        } else if arg == "migrate" {
+            migrate = true;
         } else { bail!("unknown argument; use --help"); }
     }
     let required = env_file.is_some();
@@ -22,11 +25,33 @@ fn main() -> Result<()> {
     akunkeuangan_service::util::logging::init()?;
     if loaded { tracing::info!(path = %path.display(), "local configuration loaded"); }
     akunkeuangan_service::config::init();
-    let result = tokio::runtime::Runtime::new()?.block_on(run());
+    let result = tokio::runtime::Runtime::new()?.block_on(async { if migrate { run_migrations().await } else { run().await } });
     if let Err(error) = &result {
         tracing::error!(error = %format!("{error:#}"), "server stopped");
     }
     result
+}
+
+#[cfg(feature = "postgres")]
+async fn run_migrations() -> Result<()> { db::postgres_impl::PostgresRepo::migrate_from_env().await }
+#[cfg(not(feature = "postgres"))]
+async fn run_migrations() -> Result<()> { bail!("migrate requires a build with --features postgres") }
+
+fn backend() -> String {
+    std::env::var("REPO_BACKEND").unwrap_or_else(|_| {
+        if cfg!(feature = "postgres") { "postgres" } else { "memory" }.to_string()
+    })
+}
+
+/// Only PostgreSQL checks permissions. The other backends treat every user as an
+/// administrator, so they stay on this machine unless the operator opts in.
+fn listen_address(backend: &str, allow_unchecked: Option<&str>) -> std::net::IpAddr {
+    if backend == "postgres" || allow_unchecked == Some("true") {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        tracing::warn!(backend, "this backend does not check permissions: listening on 127.0.0.1 only (ALLOW_UNCHECKED_BACKEND=true overrides)");
+        std::net::Ipv4Addr::LOCALHOST.into()
+    }
 }
 
 async fn run() -> Result<()> {
@@ -50,7 +75,8 @@ async fn run() -> Result<()> {
         tracing::info!("frontend CORS origin allowlist enabled");
         app.layer(cors)
     } else { app };
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    let host = listen_address(&backend(), std::env::var("ALLOW_UNCHECKED_BACKEND").ok().as_deref());
+    let addr = std::net::SocketAddr::from((host, port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("listening on {}", addr);
     // The audit trail records the peer address.
@@ -63,9 +89,7 @@ async fn run() -> Result<()> {
 /// - `REPO_BACKEND=postgres` + `--features postgres` → PostgreSQL + startup migrations
 /// - default → PostgreSQL when compiled in; memory must be explicit for fixtures
 async fn build_repo() -> Result<DynRepo> {
-    let backend = std::env::var("REPO_BACKEND").unwrap_or_else(|_| {
-        if cfg!(feature = "postgres") { "postgres" } else { "memory" }.to_string()
-    });
+    let backend = backend();
     tracing::info!(%backend, "initializing repository");
 
     #[cfg(feature = "postgres")]
@@ -143,4 +167,19 @@ fn jdbc_to_connect_string(jdbc: &str) -> String {
     let port = port.split(':').next().unwrap_or(port);
     if port.parse::<u16>().is_err() { return connect.to_string(); }
     format!("{protocol}{host}:{port}/{}", service)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::listen_address;
+
+    #[test]
+    fn backends_without_permission_checks_are_not_exposed_by_default() {
+        assert!(listen_address("postgres", None).is_unspecified());
+        for backend in ["memory", "oracle"] {
+            assert!(listen_address(backend, None).is_loopback());
+            assert!(listen_address(backend, Some("false")).is_loopback());
+            assert!(listen_address(backend, Some("true")).is_unspecified());
+        }
+    }
 }

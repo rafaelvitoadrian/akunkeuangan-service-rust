@@ -1,0 +1,16 @@
+# Images and actions are pinned; these updates keep the pins from going stale.
+# Not covered: digests in .gitlab-ci.yml, scripts/ and the CI service container.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

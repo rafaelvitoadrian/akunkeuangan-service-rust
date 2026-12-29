@@ -1,7 +1,7 @@
 # Public deployment: uses only your local .env.opensource values.
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-akunkeuangan}
       POSTGRES_USER: ${POSTGRES_USER:-akunkeuangan}
@@ -15,8 +15,10 @@ services:
       retries: 20
     restart: unless-stopped
 
-  akunkeuangan-rs:
+  # Runs once per start with the owner's credentials; the API never receives them.
+  migrate:
     image: ${AKUN_IMAGE_REGISTRY:-registry.gitlab.com/rafaelvito11/akunkeuangan-service-rust}:latest
+    command: ["migrate"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -25,7 +27,29 @@ services:
       DATABASE_URL: postgres://postgres:5432/${POSTGRES_DB:-akunkeuangan}
       PGUSER: ${POSTGRES_USER:-akunkeuangan}
       DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.opensource}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-akunkeuangan_app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env.opensource}
       POSTGRES_AUTO_MIGRATE: "true"
+      APP_LOG_FILE: ""
+    restart: "no"
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  akunkeuangan-rs:
+    image: ${AKUN_IMAGE_REGISTRY:-registry.gitlab.com/rafaelvito11/akunkeuangan-service-rust}:latest
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      REPO_BACKEND: postgres
+      DATABASE_URL: postgres://postgres:5432/${POSTGRES_DB:-akunkeuangan}
+      PGUSER: ${POSTGRES_APP_USER:-akunkeuangan_app}
+      DATABASE_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env.opensource}
+      POSTGRES_AUTO_MIGRATE: "false"
       POSTGRES_BOOTSTRAP_USER: ${POSTGRES_BOOTSTRAP_USER:-}
       POSTGRES_BOOTSTRAP_ADMIN_EMAIL: ${POSTGRES_BOOTSTRAP_ADMIN_EMAIL:-}
       PORT: "9091"
@@ -42,6 +66,8 @@ services:
       - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
     init: true
     read_only: true
+    volumes:
+      - uploads:/app/uploads
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
     security_opt:
@@ -52,3 +78,4 @@ services:
 
 volumes:
   postgres-data:
+  uploads:

@@ -9,13 +9,15 @@ use super::list_query::{self, ListQuery};
 mod finance;
 #[path = "postgres_report.rs"]
 mod report;
+#[path = "postgres_role.rs"]
+mod role;
 #[path = "postgres_audit.rs"]
 pub(super) mod audit;
 use crate::models::*;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
-use sqlx::{ConnectOptions, PgConnection, PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{Connection, ConnectOptions, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, str::FromStr, time::Duration};
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -73,7 +75,27 @@ impl PostgresRepo {
         Ok(updated)
     }
 
+    /// The `migrate` command: prepare the schema with the owner's credentials, then
+    /// the restricted role the service itself connects with.
+    pub async fn migrate_from_env() -> Result<()> {
+        let repo = Self::open_from_env().await?;
+        let setting = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let Some(role) = setting("POSTGRES_APP_USER") else { return Ok(()) };
+        let password = setting("POSTGRES_APP_PASSWORD").context("POSTGRES_APP_USER requires POSTGRES_APP_PASSWORD")?;
+        ensure!(setting("DATABASE_PASSWORD").as_ref() != Some(&password),
+            "POSTGRES_APP_PASSWORD must differ from the migration user's password");
+        repo.provision_runtime_role(&role, &password).await?;
+        tracing::info!(role, "restricted PostgreSQL role ready");
+        Ok(())
+    }
+
     pub async fn from_env() -> Result<Self> {
+        let repo = Self::open_from_env().await?;
+        repo.bootstrap_from_env().await?;
+        Ok(repo)
+    }
+
+    async fn open_from_env() -> Result<Self> {
         let native_url = std::env::var("DATABASE_URL")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -107,7 +129,11 @@ impl PostgresRepo {
             _ => return Err(anyhow!("POSTGRES_AUTO_MIGRATE must be true or false")),
         };
         check_tls(&options, std::env::var("DATABASE_REQUIRE_TLS").ok().as_deref())?;
-        let repo = Self::connect_with_options(options, migrate).await?;
+        Self::connect_with_options(options, migrate).await
+    }
+
+    async fn bootstrap_from_env(&self) -> Result<()> {
+        let repo = self;
         if let Ok(seed) = std::env::var("POSTGRES_BOOTSTRAP_USER") {
             if !seed.is_empty() {
                 let (email, password) = seed
@@ -130,8 +156,11 @@ impl PostgresRepo {
         }
         if let Ok(email)=std::env::var("POSTGRES_BOOTSTRAP_ADMIN_EMAIL") {
             if !email.trim().is_empty() {
-                tracing::warn!("POSTGRES_BOOTSTRAP_ADMIN_EMAIL is set and grants administrator rights again at every start; remove it after provisioning");
-                repo.grant_security_admin(&email).await?;
+                tracing::warn!("POSTGRES_BOOTSTRAP_ADMIN_EMAIL is set; remove it after provisioning");
+                if !repo.provision_security_admin(&email).await? {
+                    tracing::info!("administrator rights were granted at an earlier start and are not granted again");
+                    return Ok(());
+                }
                 // An inactive user, role or profile keeps the grant without effect.
                 if repo.require_function(&email, "UserAccount", 4).await.is_err() {
                     tracing::warn!("administrator assignment has no effect: the user, role or profile is inactive");
@@ -140,7 +169,7 @@ impl PostgresRepo {
                 }
             }
         }
-        Ok(repo)
+        Ok(())
     }
 
     pub async fn connect(url: &str, auto_migrate: bool) -> Result<Self> {
@@ -178,6 +207,7 @@ impl PostgresRepo {
             MIGRATOR.run(&mut *conn).await.context(
                 "applying PostgreSQL migrations; server will not start with a failed migration",
             )?;
+            enforce_unique_email(&mut conn).await?;
             sqlx::query(STATEMENT_TIMEOUT).execute(&mut *conn).await?;
             tracing::info!("PostgreSQL schema migrations ready");
         }
@@ -236,23 +266,37 @@ impl PostgresRepo {
             tx.commit().await?;
             return Ok(false);
         }
-        let user=save_user(
-            &mut tx,
-            UsersRequest {
-                name: Some("Admin".into()),
-                email: Some(email.into()),
-                username: Some(email.into()),
-                password: Some(password.into()),
-                lifecycle_entity: Some(json!({"activationType":{"identActivationType":1}})),
-                ..Default::default()
-            },
-            true,
-        )
-        .await?;
+        let request = UsersRequest {
+            name: Some("Admin".into()),
+            email: Some(email.into()),
+            username: Some(email.into()),
+            password: Some(password.into()),
+            lifecycle_entity: Some(json!({"activationType":{"identActivationType":1}})),
+            ..Default::default()
+        };
+        let encoded = encode_password(&request).await?;
+        let user=save_user(&mut tx, request, encoded, true).await?;
         super::postgres_security::grant_admin(&mut tx,user["id"].as_i64().context("bootstrap user id")?).await?;
         tx.commit().await?;
         Ok(true)
     }
+}
+
+/// Login needs exactly one master row per email. Not a migration: imported data may
+/// hold duplicates, and those must be resolved by hand without stopping the service.
+async fn enforce_unique_email(conn: &mut PgConnection) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(724891345014::bigint)").execute(&mut *tx).await?;
+    let duplicates: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT FROM users
+        WHERE ident_master IS NULL AND email IS NOT NULL GROUP BY email HAVING count(*)>1) d").fetch_one(&mut *tx).await?;
+    if duplicates > 0 {
+        tracing::warn!(duplicates, "several master users share an email and cannot log in; uniqueness is enforced at the first start after they are resolved");
+    } else {
+        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS users_master_email_key ON users(email) WHERE ident_master IS NULL")
+            .execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The SQLx default (`prefer`) silently falls back to plaintext. Report it, or
@@ -731,7 +775,17 @@ async fn user_fields(conn: &mut PgConnection, id: i64) -> Result<Fields> {
     .collect()
 }
 
-async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) -> Result<Value> {
+/// Hash before taking a connection, row lock or administrator lock: Argon2 work
+/// is queued. Blank passwords are left to `save_user`.
+async fn encode_password(req: &UsersRequest) -> Result<Option<String>> {
+    match req.password.as_deref().filter(|v| !v.trim().is_empty()) {
+        Some(password) => Ok(Some(super::password::encode(password).await?)),
+        None => Ok(None),
+    }
+}
+
+/// `encoded` is the result of `encode_password` for the same request.
+async fn save_user(conn: &mut PgConnection, req: UsersRequest, encoded: Option<String>, create: bool) -> Result<Value> {
     let input = crate::lifecycle::LifecycleRequest::from_value(&req.lifecycle_entity).map_err(|_| Rejected::Invalid)?;
     let lc = converted_lifecycle(conn, "USERS", &input, req.actor_ident, create).await?;
     if !create && lc.revision_state.as_ref().map(|v|v.0)==Some(6) {
@@ -750,11 +804,9 @@ async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) -> 
         && !(lc.activation_type.as_ref().map(|v| v.0) == Some(5)
             && lc_sql::has_future(conn, "USERS", input.ident_entity).await?);
     let (salt, pwd, password) = if create {
-        let password = req.password.as_deref().filter(|v| !v.trim().is_empty()).ok_or(Rejected::Invalid)?;
-        (None, Some(super::password::encode(password).await?), None)
-    } else if let Some(p) = req.password.as_deref().filter(|p| !p.is_empty()) {
-        if p.trim().is_empty() { return Err(Rejected::Invalid.into()); }
-        (None, Some(super::password::encode(p).await?), None)
+        (None, Some(encoded.ok_or(Rejected::Invalid)?), None)
+    } else if req.password.as_deref().is_some_and(|p| !p.is_empty()) {
+        (None, Some(encoded.ok_or(Rejected::Invalid)?), None)
     } else {
         // A past revision holds a past password; only a pending one keeps its own.
         let row = sqlx::query("SELECT SALT,PWD,PASSWORD FROM USERS WHERE ID=(SELECT CASE
@@ -1101,6 +1153,16 @@ impl Repository for PostgresRepo {
             Ok(if versions.len()==1 { versions.into_iter().next() } else { None })
         })
     }
+    fn end_sessions<'a>(&'a self, email: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("UPDATE users SET session_version=gen_random_uuid() WHERE email=$1 AND ident_master IS NULL")
+                .bind(email).execute(&mut *tx).await?;
+            audit::record_session(&mut tx, email, audit::Session::Logout).await?;
+            tx.commit().await?;
+            Ok(())
+        })
+    }
     fn login_session<'a>(&'a self,email:&'a str,password:&'a str,v2:bool) -> BoxFut<'a,Option<String>> {
         Box::pin(self.check_password(email,password,v2))
     }
@@ -1148,18 +1210,20 @@ impl Repository for PostgresRepo {
     }
     fn create_user_model<'a>(&'a self,req:UsersRequest)->BoxFut<'a,Value> {
         Box::pin(async move {
+            let encoded=encode_password(&req).await?;
             let mut tx=self.pool.begin().await?;
-            let raw=save_user(&mut tx,req,true).await?;
+            let raw=save_user(&mut tx,req,encoded,true).await?;
             let model=super::postgres_security::assemble_user(&mut tx,raw).await?;
             tx.commit().await?; Ok(model)
         })
     }
     fn update_user_model<'a>(&'a self,req:UsersRequest)->BoxFut<'a,Value> {
         Box::pin(async move {
+            let encoded=encode_password(&req).await?;
             let mut tx=self.pool.begin().await?;
-            super::postgres_security::lock_admins(&mut tx).await?;
-            let raw=save_user(&mut tx,req,false).await?;
-            super::postgres_security::ensure_admin_remains(&mut tx).await?;
+            let admins=super::postgres_security::lock_admins(&mut tx).await?;
+            let raw=save_user(&mut tx,req,encoded,false).await?;
+            admins.ensure_remain(&mut tx).await?;
             let model=super::postgres_security::assemble_user(&mut tx,raw).await?;
             tx.commit().await?; Ok(model)
         })
@@ -1236,16 +1300,18 @@ impl Repository for PostgresRepo {
     }
     fn create_user<'a>(&'a self, req: UsersRequest) -> BoxFut<'a, Value> {
         Box::pin(async move {
+            let encoded = encode_password(&req).await?;
             let mut tx = self.pool.begin().await?;
-            let value = save_user(&mut tx, req, true).await?;
+            let value = save_user(&mut tx, req, encoded, true).await?;
             tx.commit().await?;
             Ok(value)
         })
     }
     fn update_user<'a>(&'a self, req: UsersRequest) -> BoxFut<'a, Value> {
         Box::pin(async move {
+            let encoded = encode_password(&req).await?;
             let mut tx = self.pool.begin().await?;
-            let value = save_user(&mut tx, req, false).await?;
+            let value = save_user(&mut tx, req, encoded, false).await?;
             tx.commit().await?;
             Ok(value)
         })
@@ -1475,7 +1541,7 @@ impl Repository for PostgresRepo {
     fn record_login<'a>(&'a self, email: &'a str, success: bool) -> BoxFut<'a, ()> {
         Box::pin(async move {
             let mut tx = self.pool.begin().await?;
-            audit::record_login(&mut tx, email, success).await?;
+            audit::record_session(&mut tx, email, if success { audit::Session::Login } else { audit::Session::Refused }).await?;
             tx.commit().await?;
             Ok(())
         })
