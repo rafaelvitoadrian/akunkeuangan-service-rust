@@ -38,6 +38,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/user/login", post(api::routes::login))
         .route("/api/v1/user/loginv2", post(api::routes::loginv2))
         // ---- protected ----
+        .route("/api/v1/user/logout", post(api::routes::logout))
         // UserController
         .route(
             "/api/v2/user",

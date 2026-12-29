@@ -18,6 +18,7 @@ satu baris `auditevententry` per data yang berubah.
 | Hapus data apa pun | `DELETED`, isi `data` juga `DELETED` | sesuai data |
 | Login berhasil | `RESULT` | `User` |
 | Login gagal | `ERROR` | `User` |
+| Logout | `RESULT`, isi `data` `Logout` | `User` |
 
 Entri ditulis dalam transaksi database yang sama dengan perubahannya. Perubahan
 yang dibatalkan tidak meninggalkan catatan. Login yang ditolak karena terlalu

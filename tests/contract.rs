@@ -561,6 +561,25 @@ async fn change_password_verifies_the_current_password_when_it_is_sent() {
 }
 
 #[tokio::test]
+async fn own_password_changes_are_limited_per_user() {
+    let mem = db::memory::MemoryRepo::new();
+    mem.seed_user(1, "busy@example.test", TEST_PASSWORD, None);
+    let key = auth::SecurityKey::new(true);
+    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
+    let token = auth::generate_token("busy@example.test", "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
+    let mut statuses = Vec::new();
+    for n in 0..12 {
+        let body = format!(r#"{{"identUser":1,"newPassword":"replacement-password-{n}"}}"#);
+        statuses.push(h.send(Request::builder().method("POST").uri("/api/v2/user/change-password")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body)).unwrap()).await.0);
+    }
+    assert_eq!(statuses[0], StatusCode::OK);
+    assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS), "{statuses:?}");
+}
+
+#[tokio::test]
 async fn invalid_token_has_empty_body_and_security_headers() {
     let h = Harness::new();
     let (status, headers, body) = h.send(Request::builder().uri("/api/v2/user")

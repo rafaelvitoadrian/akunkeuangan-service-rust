@@ -31,6 +31,8 @@ limits are counted per process and multiply with the number of replicas.
 Password, activation and identity changes rotate the PostgreSQL session
 generation at commit. All prior tokens fail on the next protected request.
 Already running requests may finish. HTTP JSON fields are unchanged.
+POST `/api/v1/user/logout` does the same for the signed-in user, so it ends the
+sessions on all of their devices.
 The JWT header carries a signed session identifier in `kid`. The server
 always verifies with its own key, never one named by the token.
 
@@ -52,15 +54,25 @@ always verifies with its own key, never one named by the token.
   writes, global audit and integration reads, GET `/admin` and file upload.
   Users can change their own password. A `currentPassword` field is verified
   when sent; set `REQUIRE_CURRENT_PASSWORD=true` to make it mandatory once
-  the frontend sends it (any value except `false` or empty enables it). Upload also requires a configured
-  role header. Files in the default container directory are ephemeral.
+  the frontend sends it (any value except `false` or empty enables it). Own
+  password changes share the login limit per email (429). Upload also requires a configured
+  role header. Files are ephemeral unless `/app/uploads` is a volume, as in Compose.
 - GET `/admin` checks administrator access using the existing JSON keys.
   Unsupported mutations return 405. The integration endpoint reports a
   count only. External JMS delivery is outside this implementation.
 
 Use PostgreSQL in production. The memory and Oracle backends do not enforce
 `UserAccount` permissions: any signed-in user can call administrator endpoints.
-They are outside the scope of these PostgreSQL checks. Keep database backups and test restores.
+They are outside the scope of these PostgreSQL checks and listen on 127.0.0.1 only,
+unless `ALLOW_UNCHECKED_BACKEND=true`. Keep database backups and test restores.
+
+## Database role
+
+The service does not need to own its tables. Run `akunkeuangan_service migrate`
+with the owner's credentials plus `POSTGRES_APP_USER` and `POSTGRES_APP_PASSWORD`,
+then start the service as that role with `POSTGRES_AUTO_MIGRATE=false`. The role
+can read and change rows, but not the schema, the migration history or existing
+audit entries. The Compose files do this. Run `migrate` again after every upgrade.
 
 ## OWASP Top 10 (2025) control review
 

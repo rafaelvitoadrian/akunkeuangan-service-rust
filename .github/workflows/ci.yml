@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
         env:
           POSTGRES_DB: akun_ci
           POSTGRES_USER: akun_ci
@@ -67,6 +67,8 @@ jobs:
         run: sh scripts/scan-runtime.sh akunkeuangan-rs:ci
       - name: Smoke test final image
         run: sh scripts/test-postgres-image.sh akunkeuangan-rs:ci
+      - name: Smoke test Compose with a restricted database role
+        run: sh scripts/test-compose.sh akunkeuangan-rs:ci
 
   deploy:
     name: Deploy to Railway
@@ -85,9 +87,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '22'
       - name: Validate deployment configuration
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
@@ -95,7 +94,14 @@ jobs:
           test -n "$RAILWAY_TOKEN" || { echo 'Set the RAILWAY_TOKEN GitHub secret (Railway project token).'; exit 1; }
           test -n "$RAILWAY_SERVICE" || { echo 'Set the RAILWAY_SERVICE GitHub variable.'; exit 1; }
       - name: Install Railway CLI
-        run: npm install --global @railway/cli@5.81.1
+        # The npm package downloads this binary without checking it.
+        run: |
+          archive="$RUNNER_TEMP/railway.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/railwayapp/cli/releases/download/v5.81.1/railway-v5.81.1-x86_64-unknown-linux-musl.tar.gz" -o "$archive"
+          echo "0112cf0f845829b2dd2ae6d6177f412aefc3b26a83ef5d10ce3952702b944411  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/railway" && tar -xzf "$archive" -C "$RUNNER_TEMP/railway" railway
+          echo "$RUNNER_TEMP/railway" >> "$GITHUB_PATH"
       - name: Deploy tested source
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}

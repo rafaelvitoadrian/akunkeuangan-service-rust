@@ -197,9 +197,12 @@ pub(in crate::db) async fn record(conn: &mut PgConnection, kind: Kind, changes: 
     Ok(())
 }
 
-/// Record a login attempt. An address that matches no account is not stored:
-/// people sometimes type their password in the email field.
-pub(super) async fn record_login(conn: &mut PgConnection, email: &str, success: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Session { Login, Refused, Logout }
+
+/// Record a login attempt or logout. An address that matches no account is not
+/// stored: people sometimes type their password in the email field.
+pub(super) async fn record_session(conn: &mut PgConnection, email: &str, session: Session) -> Result<()> {
     let Ok(origin) = ORIGIN.try_with(Origin::clone) else { return Ok(()) };
     let user = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1")
         .bind(email).fetch_optional(&mut *conn).await?;
@@ -208,12 +211,13 @@ pub(super) async fn record_login(conn: &mut PgConnection, email: &str, success: 
         Some(id) => snapshot(conn, Kind::User, id).await?,
         None => Snapshot::default(),
     };
-    row.data = match (success, user) {
-        (true, _) => "Login succeeded",
-        (false, Some(_)) => "Login failed",
-        (false, None) => "Login failed: unknown account",
+    row.data = match (session, user) {
+        (Session::Login, _) => "Login succeeded",
+        (Session::Refused, Some(_)) => "Login failed",
+        (Session::Refused, None) => "Login failed: unknown account",
+        (Session::Logout, _) => "Logout",
     }.into();
-    write_entry(conn, &origin.id, if success { "RESULT" } else { "ERROR" }, Kind::User, user.unwrap_or(0), row).await
+    write_entry(conn, &origin.id, if session == Session::Refused { "ERROR" } else { "RESULT" }, Kind::User, user.unwrap_or(0), row).await
 }
 
 async fn write_event(conn: &mut PgConnection, origin: &Origin, event_type: &str, email: Option<&str>) -> Result<()> {

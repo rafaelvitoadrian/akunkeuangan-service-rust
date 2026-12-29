@@ -14,9 +14,14 @@ services:
     restart: unless-stopped
     init: true
     read_only: true
+    volumes:
+      - uploads:/app/uploads
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+
+volumes:
+  uploads:

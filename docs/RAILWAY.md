@@ -48,7 +48,9 @@ Jika membuat domain publik, samakan target port dengan `PORT` efektif
 Untuk membuat administrator pertama, isi sementara `POSTGRES_BOOTSTRAP_USER`
 dengan `email|password` milik Anda. Akun baru otomatis mendapat hak admin.
 Untuk memberikan hak tersebut ke akun yang sudah ada, gunakan
-`POSTGRES_BOOTSTRAP_ADMIN_EMAIL` dengan email akun itu. Hapus variabel
+`POSTGRES_BOOTSTRAP_ADMIN_EMAIL` dengan email akun itu. Hak diberikan sekali per
+akun; start berikutnya hanya memberikannya lagi bila tidak ada administrator aktif.
+Hapus variabel
 bootstrap setelah provisioning berhasil. Jangan memasukkan kredensial
 ke Git, workflow, atau chat.
 
@@ -83,7 +85,8 @@ disimpan sebagai environment secret di `production`.
 ## 4. Deploy dan verifikasi
 
 Merge perubahan ke `main` atau buka **Actions → Rust and PostgreSQL → Run
-workflow**, pilih `main`. CLI Railway dipatok ke versi `5.81.1` dan memakai
+workflow**, pilih `main`. CLI Railway dipatok ke versi `5.81.1` beserta checksum
+SHA-256-nya (ubah keduanya bersamaan di `ci.yml`) dan memakai
 `railway up --ci`; kegagalan deployment membuat job gagal. Timeout Actions
 30 menit membatasi proses build/deploy; jika timeout, periksa status Railway
 karena deployment yang sudah dikirim dapat tetap berjalan di sana.
@@ -107,6 +110,14 @@ uptime terus-menerus.
 Untuk rollback, gunakan deployment sebelumnya di Railway atau revert commit
 di GitHub kemudian jalankan pipeline. Backup database sebelum perubahan
 schema: rollback image tidak membatalkan migrasi database.
+
+### Role database
+
+Service di Railway memakai role dari `DATABASE_URL`. Bila role itu pemilik tabel atau
+superuser, siapkan role terbatas dengan perintah `akunkeuangan_service migrate`;
+lihat "Database role" di [SECURITY.md](../SECURITY.md). Setelah itu migrasi tidak lagi
+berjalan otomatis saat deploy, jadi perintah yang sama perlu dijalankan sebelum
+setiap versi yang membawa migrasi.
 
 ### Sesi login dan replica
 

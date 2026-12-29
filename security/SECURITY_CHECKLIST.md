@@ -44,12 +44,12 @@ Tanda `[x]` berarti pekerjaan asesmen sudah selesai. Tanda `[ ]` berarti tindaka
 
 ## Keputusan pemilik
 
-- [ ] SEC-012: Tidak ada logout di server
+- [x] SEC-012: Tidak ada logout di server
 - [ ] SEC-016: Daftar tanpa pagination
-- [ ] SEC-017: API memakai superuser PostgreSQL di Compose
-- [ ] SEC-026: Railway CLI dipasang tanpa verifikasi integritas
-- [ ] SEC-035: Beberapa image dirujuk dengan tag yang dapat berubah
-- [ ] SEC-036: Upload gagal pada Compose yang read-only
-- [ ] SEC-039: Pengguna biasa menerima identitas administrator pengubah terakhir
+- [x] SEC-017: API memakai superuser PostgreSQL di Compose
+- [x] SEC-026: Railway CLI dipasang tanpa verifikasi integritas
+- [x] SEC-035: Beberapa image dirujuk dengan tag yang dapat berubah
+- [x] SEC-036: Upload gagal pada Compose yang read-only
+- [x] SEC-039: Pengguna biasa menerima identitas administrator pengubah terakhir
 - [ ] SEC-018: apakah hash lama di baris revisi dihapus
-- [ ] SEC-020: apakah pemberian hak admin dijadikan sekali pakai
+- [x] SEC-020: apakah pemberian hak admin dijadikan sekali pakai

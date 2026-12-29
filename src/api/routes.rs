@@ -167,6 +167,15 @@ pub async fn loginv2(
     }
 }
 
+/// POST /api/v1/user/logout → 200 `true`. Tokens carry no session of their own,
+/// so this signs the user out on every device.
+pub async fn logout(State(state): State<S>, Extension(actor): Extension<AuthUser>) -> Response {
+    match state.repo.end_sessions(&actor.0).await {
+        Ok(()) => (StatusCode::OK, Json(true)).into_response(),
+        Err(error) => super::security::failure(error, "/api/v1/user/logout"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UserController — base /api/v2/user (auth)
 // ---------------------------------------------------------------------------
@@ -198,14 +207,25 @@ pub async fn user_get_by_id(State(state): State<S>, Extension(actor): Extension<
     let Ok(Path(id)) = id else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, original.0.path());
     };
+    let may_view = state.repo.require_function(&actor.0, "UserAccount", 2).await;
+    let privileged = may_view.is_ok();
     if actor_ident(&state, &actor.0).await != Some(id) {
-        if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 2).await {
+        if let Err(e) = may_view {
             return super::security::failure(e, original.0.path());
         }
     }
     match state.repo.fetch_user_by_id(id).await {
         Ok(Some(user)) if user["revisionState"]["deleted"] == true || !user["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
-        Ok(Some(user)) => user_response(&state,user,original.0.path()).await,
+        Ok(Some(user)) => match state.repo.user_model(user).await {
+            Ok(mut model) => {
+                // Users without the View level see their own record, not which
+                // administrator changed it.
+                let editor = &mut model["lifecycleEntity"]["lastUpdateUser"];
+                if !privileged && editor["ident"].as_i64() != Some(id) { *editor = serde_json::Value::Null; }
+                Json(model).into_response()
+            }
+            Err(error) => super::security::failure(error, original.0.path()),
+        },
         Ok(None) => errors::empty_body(StatusCode::OK),
         Err(error) => {
             errors::log_failure(&error);
@@ -255,8 +275,14 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
         if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
             return super::security::failure(e, path);
         }
-    } else if let Some(response) = reject_current_password(&state, &actor.0, req.current_password.as_deref(), path).await {
-        return response;
+    } else {
+        // Every change costs Argon2 time that logins of other users wait for.
+        if !super::login_limit::allow(&actor.0) {
+            return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, path);
+        }
+        if let Some(response) = reject_current_password(&state, &actor.0, req.current_password.as_deref(), path).await {
+            return response;
+        }
     }
     if crate::auth::password_too_short(&password) {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
@@ -283,9 +309,6 @@ async fn reject_current_password(state: &S, email: &str, current: Option<&str>, 
         }
         return None;
     };
-    if !super::login_limit::allow(email) {
-        return Some(errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, path));
-    }
     match state.repo.login_session(email, current, true).await {
         Ok(Some(_)) => None,
         Ok(None) => Some(errors::whitelabel_error(StatusCode::BAD_REQUEST, path)),
@@ -313,12 +336,6 @@ pub async fn user_update(State(state): State<S>, Extension(actor): Extension<Aut
             Json(updated).into_response()
         }
         Err(e) => super::security::failure(e, "/api/v2/user"),
-    }
-}
-
-async fn user_response(state:&S,raw:serde_json::Value,path:&str)->Response {
-    match state.repo.user_model(raw).await {
-        Ok(model)=>Json(model).into_response(),Err(error)=>super::security::failure(error,path),
     }
 }
 

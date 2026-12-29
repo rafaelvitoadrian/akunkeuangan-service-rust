@@ -30,7 +30,8 @@ locally does not make registry tags available.
 
 ```powershell
 Copy-Item .env.opensource.example .env.opensource
-# Edit .env.opensource: set POSTGRES_PASSWORD to your own secret.
+# Edit .env.opensource: set POSTGRES_PASSWORD and POSTGRES_APP_PASSWORD to two
+# different secrets. The API only receives the second one.
 # Optional first login: POSTGRES_BOOTSTRAP_USER=email|password
 docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml up -d
 ```
@@ -45,6 +46,7 @@ in a named volume; do not use `down -v` unless you intend to delete it.
 `latest` follows default-branch/release publication. Version tags are pinned;
 their immutability must be enforced in registry policy. Back up PostgreSQL
 before upgrades; downgrading an image does not undo schema migrations.
+Images without the `migrate` command do not work with these Compose files.
 
 API: http://localhost:9091; readiness: http://localhost:9091/health/ready.
 Compose listens on 127.0.0.1 only, because the API itself has no TLS. To serve

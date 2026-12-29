@@ -13,6 +13,7 @@ Asesmen defensif untuk commit `562307e`. Mulai dari [laporan akhir](FINAL_SECURI
 | [07_PATCH_SUMMARY.md](07_PATCH_SUMMARY.md) | Isi patch, cara memasang, dan cara membalik |
 | [08_TEST_RESULTS.md](08_TEST_RESULTS.md) | Hasil uji |
 | [09_PATCH_REVIEW.md](09_PATCH_REVIEW.md) | Review patch oleh agent lain |
+| [10_FOLLOW_UP.md](10_FOLLOW_UP.md) | Status terbaru setiap temuan yang belum tertutup saat asesmen |
 | [findings.json](findings.json) | Data temuan yang dapat diolah mesin |
 | `agents/` | Laporan asli agent, verifikator, dan reviewer |
 | `patches/` | 33 patch individual dan satu patch gabungan |

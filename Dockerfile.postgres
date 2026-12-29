@@ -1,6 +1,4 @@
-# syntax=docker/dockerfile:1.7
-ARG RUST_VERSION=1.99.1
-FROM rust:${RUST_VERSION}-slim-bookworm AS build
+FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
 WORKDIR /build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential ca-certificates \
@@ -17,7 +15,7 @@ COPY tests ./tests
 COPY golden ./golden
 RUN cargo build --locked --release --no-default-features --features postgres
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 ARG VERSION=1.0.1
 ARG VCS_REF=unknown
 ARG SOURCE=https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
@@ -42,6 +40,8 @@ ENV REPO_BACKEND=postgres \
 COPY --from=build /build/target/release/akunkeuangan_service /usr/local/bin/akunkeuangan_service
 COPY LICENSE THIRD-PARTY-NOTICES.md /usr/share/doc/akunkeuangan-service-rust/
 WORKDIR /app
+RUN mkdir /app/uploads && chown 65532:65532 /app/uploads && chmod 0700 /app/uploads
+ENV FILETRANSFER_TARGET_DIRECTORY=/app/uploads
 USER 65532:65532
 EXPOSE 9091
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
