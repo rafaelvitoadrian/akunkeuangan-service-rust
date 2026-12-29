@@ -1,0 +1,53 @@
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..2d8ef6e 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -325,7 +325,10 @@ fn user_from_row(row: &PgRow, strict: bool) -> Result<Value> {
+ }
+ 
+ pub(super) async fn raw_users(conn: &mut PgConnection) -> Result<Vec<Value>> {
+-    sqlx::query(&format!("SELECT {USER_COLS},{LC_COLS} FROM USERS ORDER BY ID"))
++    // Masters plus the rows a graph can reference; other revisions only add cost.
++    sqlx::query(&format!("SELECT {USER_COLS},{LC_COLS} FROM USERS WHERE ident_master IS NULL
++        OR id IN (SELECT user_id FROM permissionprofile WHERE user_id IS NOT NULL)
++        OR id IN (SELECT DISTINCT ident_lastupdateuser FROM users WHERE ident_lastupdateuser IS NOT NULL) ORDER BY ID"))
+         .fetch_all(conn).await?.iter().map(|row| user_from_row(row, false)).collect()
+ }
+ fn akun_from_row(row: &PgRow, strict: bool) -> Result<Value> {
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..11e7156 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -528,6 +528,32 @@ async fn signed(repo:&PostgresRepo,email: &str) -> String {
+     .unwrap()
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn user_models_keep_their_last_editor_when_revisions_are_skipped() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    for email in ["admin@example.test", "member@example.test"] {
++        repo.bootstrap_user(email, "initial-password").await.unwrap();
++    }
++    let admin = repo.resolve_actor_ident("admin@example.test").await.unwrap().unwrap();
++    let member = repo.resolve_actor_ident("member@example.test").await.unwrap().unwrap();
++    let request: UsersRequest = serde_json::from_value(json!({"name":"Member","email":"member@example.test","username":"member",
++        "lifecycleEntity":{"identEntity":member,"activationType":{"identActivationType":1}}})).unwrap();
++    repo.update_user_model(UsersRequest { actor_ident: Some(admin), ..request }).await.unwrap();
++    for _ in 0..3 { repo.change_password(member, "replacement-password").await.unwrap(); }
++    let models = repo.fetch_all_user_models().await.unwrap();
++    assert_eq!(models.len(), 2);
++    let model = models.iter().find(|m| m["ident"] == member).unwrap();
++    assert!(model.to_string().contains("admin@example.test"), "{model}");
++    // The current revision is not a master row and must still be assembled.
++    let revision = repo.fetch_user_by_id(member).await.unwrap().unwrap()["identRevision"].as_i64().unwrap();
++    let raw = repo.fetch_user_by_id(revision).await.unwrap().unwrap();
++    assert_eq!(repo.user_model(raw).await.unwrap()["ident"], revision);
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_changes() {

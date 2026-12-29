@@ -1,0 +1,28 @@
+diff --git a/src/util/jackson_serde.rs b/src/util/jackson_serde.rs
+index e9f13df..3d835fd 100644
+--- a/src/util/jackson_serde.rs
++++ b/src/util/jackson_serde.rs
+@@ -295,6 +295,23 @@ mod tests {
+     use super::*;
+     use rust_decimal::Decimal;
+ 
++    #[test]
++    fn decimals_that_expand_in_responses_are_rejected() {
++        #[derive(serde::Deserialize)]
++        struct Amount { #[serde(deserialize_with = "exact_decimal::deserialize")] v: Option<ExactDecimal> }
++        let parse = |v: &str| serde_json::from_str::<Amount>(&format!(r#"{{"v":{v}}}"#)).map(|a| a.v.unwrap().to_string());
++        for ok in ["0", "-12.50", "1e2", "1e37", "0e30", "0.001", "123456789012345678901234567890.123456789",
++            "99999999999999999999999999999999999999", "1e-38"] {
++            assert!(parse(ok).is_ok(), "{ok}");
++            assert!(parse(&format!("\"{ok}\"")).is_ok(), "{ok}");
++        }
++        for bad in ["1e38", "1e131071", "-1e131071", "1e-39", "1e-16383", "1e99999999999999999999",
++            "100000000000000000000000000000000000000"] {
++            assert!(parse(bad).is_err(), "{bad}");
++            assert!(parse(&format!("\"{bad}\"")).is_err(), "{bad}");
++        }
++    }
++
+     #[test]
+     fn timestamp_null_is_json_null() {
+         let s = serde_json::to_string(&Wrapper { t: None }).unwrap();

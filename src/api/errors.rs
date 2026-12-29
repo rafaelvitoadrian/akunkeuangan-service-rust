@@ -18,6 +18,31 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+/// Log what an operator needs to diagnose a 500. Database messages and details can
+/// contain row values, so only the error code and schema names are recorded.
+pub fn log_failure(error: &anyhow::Error) {
+    #[cfg(feature = "postgres")]
+    if let Some(error) = error.downcast_ref::<sqlx::Error>() {
+        if let sqlx::Error::Database(db) = error {
+            tracing::error!(sqlstate = db.code().as_deref().unwrap_or("unknown"),
+                table = db.table().unwrap_or(""), constraint = db.constraint().unwrap_or(""),
+                "request operation failed: database error");
+            return;
+        }
+        let kind = match error {
+            sqlx::Error::PoolTimedOut => "pool timeout",
+            sqlx::Error::Io(_) => "connection",
+            sqlx::Error::Tls(_) => "tls",
+            sqlx::Error::RowNotFound => "row not found",
+            _ => "other",
+        };
+        tracing::error!(kind, "request operation failed: database client error");
+        return;
+    }
+    let _ = error;
+    tracing::error!("request operation failed");
+}
+
 /// Whitelabel /error JSON ala Spring Boot:
 /// {"timestamp":"yyyy-MM-dd'T'HH:mm:ss.SSSXXX","status":N,"error":"...","path":"..."}
 /// (field "message" tidak muncul kecuali server.error.include-message=always)

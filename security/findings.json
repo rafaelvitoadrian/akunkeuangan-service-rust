@@ -1,0 +1,1580 @@
+{
+  "schema_version": 1,
+  "project": "akunkeuangan-service-rust",
+  "commit": "562307e",
+  "date": "2026-12-29",
+  "method": "Independent subagents (fallback). Not a Claude Security scan.",
+  "summary": {
+    "raw_findings": 61,
+    "verified": 40,
+    "critical": 0,
+    "high": 1,
+    "medium": 9,
+    "low": 18,
+    "informational": 12,
+    "duplicate": 13,
+    "false_positive": 5,
+    "already_mitigated": 2,
+    "needs_manual_review": 1,
+    "insufficient_evidence": 0,
+    "patches": 33
+  },
+  "findings": [
+    {
+      "id": "SEC-001",
+      "title": "Rilis 1.0.0 mendahului perbaikan otorisasi, tetapi versi di HEAD masih 1.0.0",
+      "severity": "HIGH",
+      "confidence": "MEDIUM",
+      "status": "VERIFIED",
+      "component": "Rilis dan distribusi",
+      "source_ids": [
+        "A08-1",
+        "A06-05"
+      ],
+      "locations": [
+        {
+          "file": "Cargo.toml",
+          "lines": "3"
+        },
+        {
+          "file": "README.md",
+          "lines": "35-44"
+        },
+        {
+          "file": "compose.1.0.0.yaml",
+          "lines": "19"
+        },
+        {
+          "file": ".github/workflows/ci.yml",
+          "lines": "65"
+        }
+      ],
+      "standard": "ASVS V14.2.1; NIST SSDF RV.2",
+      "root_cause": "Tag `v1.0.0` menunjuk commit `422974d`, sebelum pemeriksaan pemilik dan hak admin ditambahkan. Perbaikannya masuk ke HEAD tanpa kenaikan versi.",
+      "impact": "Instance dari tag itu mengizinkan pengguna biasa mengganti password pengguna lain dan membaca akun pengguna lain. Keduanya direproduksi secara lokal pada kode tag tersebut.",
+      "existing_mitigations": "Kode HEAD sudah benar. Isi image `1.0.0` di registry dan ada tidaknya instance yang berjalan tidak diperiksa.",
+      "remediation": "Naikkan versi, peringatkan pengguna, terbitkan 1.0.1, dan ganti semua instance 1.0.0. Tinjau akun, role, dan perubahan password di instance lama.",
+      "regression_test": "Pemeriksaan versi `scripts/publish-postgres-image.sh --check` dan build `--locked`.",
+      "effort": "Kecil untuk patch; sedang untuk rilis",
+      "patch": "security/patches/SEC-001.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": "Tag, publikasi image, dan pemberitahuan pengguna harus dilakukan pemilik. Severity turun ke MEDIUM bila pemilik memastikan 1.0.0 tidak pernah diterbitkan atau dijalankan."
+    },
+    {
+      "id": "SEC-002",
+      "title": "Ganti password sendiri tidak meminta password lama",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Autentikasi",
+      "source_ids": [
+        "A01-1"
+      ],
+      "locations": [
+        {
+          "file": "src/api/routes.rs",
+          "lines": "209-226"
+        },
+        {
+          "file": "src/models.rs",
+          "lines": "221-228"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "1083-1108"
+        }
+      ],
+      "standard": "ASVS V2.1.6",
+      "root_cause": "DTO hanya memuat `identUser` dan `newPassword`; sesi yang sah dianggap cukup.",
+      "impact": "Pemegang token curian dapat mengambil alih akun secara permanen dan mengeluarkan pemilik aslinya.",
+      "existing_mitigations": "Token berumur 120 menit; admin dapat mereset password.",
+      "remediation": "Verifikasi `currentPassword`, lalu wajibkan setelah frontend mengirimnya.",
+      "regression_test": "Password lama yang salah atau kosong ditolak; klien lama tetap berjalan saat opsi mati.",
+      "effort": "Kecil; perlu perubahan frontend",
+      "patch": "security/patches/SEC-002.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": "Celah baru tertutup setelah `REQUIRE_CURRENT_PASSWORD=true` diaktifkan, dan hanya untuk pengguna biasa. Token administrator tetap dapat mengganti password apa pun, termasuk miliknya, lewat `PUT /api/v2/user`. Default-nya mati agar klien lama tidak rusak."
+    },
+    {
+      "id": "SEC-003",
+      "title": "Tidak ada panjang minimum password",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Autentikasi",
+      "source_ids": [
+        "A01-2"
+      ],
+      "locations": [
+        {
+          "file": "src/api/routes.rs",
+          "lines": "218"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "606"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "609"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "100-103"
+        }
+      ],
+      "standard": "ASVS V2.1.1",
+      "root_cause": "Kode hanya menolak password kosong.",
+      "impact": "Password satu karakter diterima. Batas login 10 per menit per email tidak cukup melindungi password selemah itu.",
+      "existing_mitigations": "Argon2id dan batas percobaan login.",
+      "remediation": "Minimum 12 karakter untuk password baru, termasuk akun bootstrap baru. Login dengan password lama yang pendek tetap diterima.",
+      "regression_test": "11 karakter ditolak, 12 diterima, dihitung per karakter; login lama tetap bekerja.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-003.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Mengubah perilaku: permintaan dengan password pendek kini mendapat 400. Daftar password bocor (V2.1.7) tidak dicakup."
+    },
+    {
+      "id": "SEC-004",
+      "title": "Pihak anonim dapat menghabiskan kuota login semua pengguna",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Autentikasi dan ketersediaan",
+      "source_ids": [
+        "A01-3",
+        "A04-4"
+      ],
+      "locations": [
+        {
+          "file": "src/api/login_limit.rs",
+          "lines": "18"
+        },
+        {
+          "file": "src/api/login_limit.rs",
+          "lines": "21"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "50"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "116"
+        }
+      ],
+      "standard": "ASVS V11.1.4; OWASP API4:2023",
+      "root_cause": "Batas 300 per menit berlaku global tanpa membedakan sumber.",
+      "impact": "Sekitar 300 permintaan anonim per menit membuat semua login sah mendapat 429.",
+      "existing_mitigations": "Kuota pulih tiap 60 detik; sesi aktif tetap berjalan; `SECURITY.md` menganjurkan batas di gateway.",
+      "remediation": "Tambahkan batas per klien dari header proxy tepercaya, dan pertahankan batas per email serta batas global.",
+      "regression_test": "Satu klien tidak dapat menghabiskan kuota; alamat diambil dari proxy terdekat.",
+      "effort": "Kecil; perlu konfigurasi proxy",
+      "patch": "security/patches/SEC-004.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": "Aktif hanya bila `LOGIN_CLIENT_IP_HEADER` diisi dan proxy selalu menimpa header itu. Penyerang dengan banyak alamat tetap perlu ditahan di edge."
+    },
+    {
+      "id": "SEC-005",
+      "title": "TLS ke PostgreSQL bersifat oportunistik",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Koneksi database",
+      "source_ids": [
+        "A05-1",
+        "A06-04"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "76"
+        },
+        {
+          "file": "docs/RAILWAY.md",
+          "lines": "34-36"
+        }
+      ],
+      "standard": "ASVS V9.2.1, V9.2.2",
+      "root_cause": "Tanpa `sslmode`, SQLx memakai `prefer` dan kembali ke koneksi polos bila server menolak TLS.",
+      "impact": "Pihak di jalur jaringan dapat membaca password database dan data keuangan. Uji lokal dengan server tiruan memperlihatkan password uji dikirim polos.",
+      "existing_mitigations": "Jaringan privat Compose atau Railway mengurangi paparan.",
+      "remediation": "Pakai `sslmode=require` atau lebih ketat di luar jaringan privat. Beri peringatan saat startup dan sediakan opsi menolak start.",
+      "regression_test": "Setiap mode `sslmode` diklasifikasikan benar; opsi wajib menolak mode yang longgar.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-005.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Nilai `sslmode` produksi harus diatur pemilik. `require` mencegah koneksi polos, tetapi tidak memeriksa identitas server."
+    },
+    {
+      "id": "SEC-006",
+      "title": "Argon2 berjalan sambil menahan koneksi database dan row lock",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Password dan pool koneksi",
+      "source_ids": [
+        "A04-2",
+        "A01-5",
+        "A05-5"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "1085-1095"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "126-129"
+        },
+        {
+          "file": "src/db/password.rs",
+          "lines": "6"
+        }
+      ],
+      "standard": "ASVS V11.1.4; OWASP API4:2023",
+      "root_cause": "`encode` dipanggil setelah `pool.begin()`, padahal hanya ada dua slot Argon2.",
+      "impact": "Satu pengguna dengan 1.200 permintaan bersamaan menahan API bagi pengguna lain selama 28,8 detik.",
+      "existing_mitigations": "Token gugur setelah perubahan pertama, tetapi permintaan yang sudah berjalan tetap selesai.",
+      "remediation": "Hitung hash sebelum mengambil koneksi.",
+      "regression_test": "Pembacaan pengguna lain tidak ikut antre di belakang ganti password.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-006.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED WITH NOTES",
+      "notes": "Koneksi database tidak lagi tertahan, tetapi login pengguna lain masih antre di dua slot Argon2: 15,1 detik saat 1.200 perubahan berjalan bersamaan. `REQUIRE_CURRENT_PASSWORD=true` menahan permintaan tanpa password lama. `save_user` (khusus admin) belum diubah."
+    },
+    {
+      "id": "SEC-007",
+      "title": "Teks tanpa batas panjang digandakan di setiap baris daftar",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "API keuangan",
+      "source_ids": [
+        "A04-1",
+        "A03-3"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "473-489"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "697-699"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "823-827"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "885-901"
+        }
+      ],
+      "standard": "ASVS V5.1.4; OWASP API4:2023",
+      "root_cause": "Akun dan kategori disalin ke tiap transaksi, sedangkan panjang teksnya tidak dibatasi.",
+      "impact": "Deskripsi 2 MB dengan 100 transaksi menghasilkan respons 200 MB dan RSS 430 MB dari satu GET.",
+      "existing_mitigations": "Body maksimum 2 MiB; hanya data milik sendiri; akun dibuat admin.",
+      "remediation": "Tolak teks di atas 4.000 karakter saat menulis.",
+      "regression_test": "4.000 karakter diterima, 4.001 ditolak pada akun, kategori, dan transaksi.",
+      "effort": "Kecil; perlu cek data",
+      "patch": "security/patches/SEC-007.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": "Sebelum rilis, periksa `max(length(kolom))` di produksi: PUT pada baris lama yang lebih panjang akan ditolak. Baris lama tidak dipotong."
+    },
+    {
+      "id": "SEC-008",
+      "title": "Eksponen angka desimal tidak dibatasi",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Parsing input",
+      "source_ids": [
+        "A03-2"
+      ],
+      "locations": [
+        {
+          "file": "src/util/jackson_serde.rs",
+          "lines": "36-51"
+        },
+        {
+          "file": "migrations/postgres/0001_initial.sql",
+          "lines": "79"
+        }
+      ],
+      "standard": "ASVS V5.1.4; OWASP API4:2023",
+      "root_cause": "Nilai seperti `1e131071` diterima dan disimpan ringkas oleh PostgreSQL.",
+      "impact": "Delapan karakter input menjadi 131.072 digit di setiap baris respons. Lima puluh transaksi menghasilkan 19,7 MB.",
+      "existing_mitigations": "Hanya data milik sendiri; PostgreSQL membatasi 131.072 digit.",
+      "remediation": "Batasi 38 digit bulat dan skala 38, dihitung tanpa mengekspansi eksponen.",
+      "regression_test": "Nilai batas diterima dan nilai di luar batas ditolak, baik berupa angka maupun string.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-008.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Nilai lama di database tidak diubah."
+    },
+    {
+      "id": "SEC-009",
+      "title": "Binding form berindeks mengalokasikan memori jauh di atas ukuran body",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Parsing input",
+      "source_ids": [
+        "A03-1"
+      ],
+      "locations": [
+        {
+          "file": "src/security.rs",
+          "lines": "293-302"
+        },
+        {
+          "file": "src/api/security.rs",
+          "lines": "106-122"
+        }
+      ],
+      "standard": "ASVS V11.1.4; OWASP API4:2023",
+      "root_cause": "Batas 256 berlaku per array, bukan untuk seluruh permintaan.",
+      "impact": "Body 400 KB memakai 369 MB, juga dari pengguna tanpa hak admin karena binding mendahului pemeriksaan hak.",
+      "existing_mitigations": "Sesi sah wajib; body maksimum 2 MiB.",
+      "remediation": "Batasi total elemen per permintaan menjadi 65.536.",
+      "regression_test": "Form renggang ditolak; form rapat 256 elemen tetap diterima.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-009.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED WITH NOTES",
+      "notes": "Form dengan objek bertingkat masih memakai sekitar 109 kali ukuran body (218 MiB untuk body maksimum 2 MiB), mendekati JSON biasa (141 MiB)."
+    },
+    {
+      "id": "SEC-010",
+      "title": "Identitas JSON bertingkat menyalin subtree di setiap level",
+      "severity": "MEDIUM",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Parsing input",
+      "source_ids": [
+        "A03-4"
+      ],
+      "locations": [
+        {
+          "file": "src/util/jackson_serde.rs",
+          "lines": "104-111"
+        }
+      ],
+      "standard": "ASVS V11.1.4; OWASP API4:2023",
+      "root_cause": "`value.clone()` dijalankan untuk setiap `id` atau `entityIdent`, termasuk yang bertingkat.",
+      "impact": "Body kecil dapat memakai CPU jauh lebih besar daripada body biasa berukuran sama.",
+      "existing_mitigations": "Kedalaman JSON maksimum 128; body maksimum 2 MiB; sesi wajib.",
+      "remediation": "Pindahkan nilai terakhir satu kali, tanpa menyalin.",
+      "regression_test": "Hasil normalisasi tetap sama; waktunya sebanding dengan JSON biasa.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-010.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": ""
+    },
+    {
+      "id": "SEC-011",
+      "title": "Waktu respons login membedakan akun yang ada",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Autentikasi",
+      "source_ids": [
+        "A01-4"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "30"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "33-45"
+        }
+      ],
+      "standard": "CWE-208; WSTG-IDNT-04",
+      "root_cause": "Argon2 hanya dijalankan bila akun aktif dan sudah memakai hash baru.",
+      "impact": "Email terdaftar dapat ditebak dari waktu respons (20,6 ms dibanding 0,2 ms di tingkat repository).",
+      "existing_mitigations": "Pesan seragam; batas login global.",
+      "remediation": "Jalankan verifikasi tiruan pada jalur gagal lainnya.",
+      "regression_test": "Waktu akun tidak ada, nonaktif, dan lama setara dengan akun aktif.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-011.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Batas login global harus tetap ada karena email acak kini ikut memakai slot Argon2."
+    },
+    {
+      "id": "SEC-012",
+      "title": "Tidak ada logout di server",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Sesi",
+      "source_ids": [
+        "A01-6"
+      ],
+      "locations": [
+        {
+          "file": "src/lib.rs",
+          "lines": "35-113"
+        },
+        {
+          "file": "src/auth.rs",
+          "lines": "78"
+        }
+      ],
+      "standard": "ASVS V3.3.1",
+      "root_cause": "Tidak ada endpoint yang memutar `session_version` atas permintaan pengguna.",
+      "impact": "Token yang bocor berlaku sampai 120 menit setelah pengguna merasa sudah keluar.",
+      "existing_mitigations": "Umur token 120 menit; ganti password mencabut semua token.",
+      "remediation": "Tambahkan endpoint logout yang memutar `session_version`.",
+      "regression_test": "Token lama mendapat 401 setelah logout.",
+      "effort": "Kecil; perlu perubahan frontend",
+      "patch": null,
+      "patch_coverage": "none",
+      "in_combined_patch": false,
+      "patch_review_round_1": null,
+      "patch_review_final": null,
+      "notes": "Menambah endpoint publik memerlukan persetujuan pemilik, dan hanya berguna bila frontend memanggilnya."
+    },
+    {
+      "id": "SEC-013",
+      "title": "Administrator terakhir dapat mengunci sistem",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Otorisasi",
+      "source_ids": [
+        "A02-01"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "989-998"
+        },
+        {
+          "file": "src/db/postgres_security.rs",
+          "lines": "283-329"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "949-976"
+        }
+      ],
+      "standard": "ASVS V11.1.1 (logika bisnis)",
+      "root_cause": "Tidak ada pemeriksaan bahwa masih ada admin efektif setelah perubahan.",
+      "impact": "Kesalahan admin, atau dua admin yang saling mencabut hak, membuat sistem tanpa admin.",
+      "existing_mitigations": "Admin tidak dapat menghapus dirinya; operator dapat memulihkan lewat variabel lingkungan.",
+      "remediation": "Serialkan perubahan hak dan tolak dengan 409 bila tidak ada admin tersisa.",
+      "regression_test": "Tiga jalur penguncian mendapat 409; admin kedua membuka kembali operasi itu.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-013.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED WITH NOTES",
+      "notes": "Penguncian langsung dan perubahan bersamaan tertutup. Admin terakhir masih dapat mengisi tanggal deaktivasi di masa depan dan kehilangan akses pada tanggal itu; melarangnya perlu keputusan pemilik. `save_user` menghitung Argon2 sambil memegang kunci admin, sehingga penulisan admin lain dapat gagal bila antrean Argon2 melebihi 30 detik."
+    },
+    {
+      "id": "SEC-014",
+      "title": "Seluruh revisi pengguna dibaca pada permintaan pengguna biasa",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "API pengguna",
+      "source_ids": [
+        "A04-3"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "327-330"
+        },
+        {
+          "file": "src/db/postgres_security_graph.rs",
+          "lines": "22-28"
+        },
+        {
+          "file": "src/api/security.rs",
+          "lines": "46"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "183"
+        }
+      ],
+      "standard": "OWASP API4:2023; ASVS V11.1.4",
+      "root_cause": "`raw_users` memuat semua baris, termasuk revisi yang tidak pernah dirujuk.",
+      "impact": "Biaya setiap permintaan naik seiring jumlah revisi (96 ms pada 5.000 baris).",
+      "existing_mitigations": "Hash tidak dikirim ke klien; biayanya kecil pada ukuran wajar.",
+      "remediation": "Muat hanya baris master dan baris yang dirujuk.",
+      "regression_test": "Nama pengubah terakhir dan model revisi tetap sama.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-014.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "REJECTED",
+      "patch_review_final": "APPROVED",
+      "notes": "Tes regresinya hanya menjaga perilaku lama dan juga lulus pada kode asli. Kecepatannya diukur terpisah."
+    },
+    {
+      "id": "SEC-015",
+      "title": "Tidak ada batas waktu statement dan header",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Ketersediaan",
+      "source_ids": [
+        "A04-5"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "126-141"
+        },
+        {
+          "file": "src/main.rs",
+          "lines": "51"
+        }
+      ],
+      "standard": "OWASP API4:2023",
+      "root_cause": "`statement_timeout` bernilai 0 dan `axum::serve` tidak memiliki batas waktu header.",
+      "impact": "Statement yang macet menahan koneksi pool; klien lambat menahan soket.",
+      "existing_mitigations": "`acquire_timeout` 30 detik; edge mungkin menutup koneksi lambat.",
+      "remediation": "Pasang `statement_timeout` 30 detik kecuali untuk migrasi. Batasi header lambat di reverse proxy.",
+      "regression_test": "Statement yang terkunci berhenti, dan koneksi kembali dapat dipakai.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-015.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Header lambat tidak ditutup patch ini dan perlu ditangani di edge."
+    },
+    {
+      "id": "SEC-016",
+      "title": "Daftar tanpa pagination",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "API keuangan",
+      "source_ids": [
+        "A04-6"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "430-432"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "1162-1164"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "500-502"
+        }
+      ],
+      "standard": "OWASP API4:2023",
+      "root_cause": "Kontrak lama mengembalikan daftar penuh.",
+      "impact": "100.000 transaksi menghasilkan 143 MB dan RSS 324 MB untuk satu permintaan.",
+      "existing_mitigations": "Hanya data milik sendiri; dukungan gzip.",
+      "remediation": "Tambahkan parameter pagination opsional bersama frontend.",
+      "regression_test": "Urutan dan kelengkapan halaman; perilaku default tetap.",
+      "effort": "Sedang",
+      "patch": null,
+      "patch_coverage": "none",
+      "in_combined_patch": false,
+      "patch_review_round_1": null,
+      "patch_review_final": null,
+      "notes": "Tes yang ada menegaskan daftar penuh sebagai kontrak, jadi perubahan ini keputusan pemilik."
+    },
+    {
+      "id": "SEC-017",
+      "title": "API memakai superuser PostgreSQL di Compose",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Database",
+      "source_ids": [
+        "A05-2",
+        "A08-6"
+      ],
+      "locations": [
+        {
+          "file": "compose.yaml",
+          "lines": "7"
+        },
+        {
+          "file": "compose.yaml",
+          "lines": "26"
+        },
+        {
+          "file": "compose.latest.yaml",
+          "lines": "7"
+        },
+        {
+          "file": "compose.postgres.yaml",
+          "lines": "6"
+        }
+      ],
+      "standard": "ASVS V1.2.1, V14.1.1",
+      "root_cause": "`POSTGRES_USER` image resmi adalah superuser dan dipakai langsung oleh API.",
+      "impact": "Bila API dikuasai penyerang, dampaknya meluas ke seluruh server database.",
+      "existing_mitigations": "Query memakai bind; database tidak dibuka ke jaringan luar.",
+      "remediation": "Pisahkan role migrasi dan role runtime dengan hak minimum.",
+      "regression_test": "Startup dan seluruh tes integrasi dengan role runtime.",
+      "effort": "Sedang",
+      "patch": null,
+      "patch_coverage": "none",
+      "in_combined_patch": false,
+      "patch_review_round_1": null,
+      "patch_review_final": null,
+      "notes": "Kumpulan GRANT belum diuji, init script tidak berjalan pada volume lama, dan role Railway tidak diketahui."
+    },
+    {
+      "id": "SEC-018",
+      "title": "Menyunting revisi lama menghidupkan kembali password lama",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Password",
+      "source_ids": [
+        "A05-3",
+        "A01-8"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "612-614"
+        },
+        {
+          "file": "src/db/postgres_lifecycle.rs",
+          "lines": "251-256"
+        }
+      ],
+      "standard": "ASVS V2.4.1",
+      "root_cause": "`save_user` menyalin kredensial dari revisi yang disunting, bukan dari baris master.",
+      "impact": "Password yang sudah diganti dapat berlaku kembali tanpa peringatan.",
+      "existing_mitigations": "Hanya admin level 4 dengan urutan yang tidak biasa.",
+      "remediation": "Ambil kredensial dari master, kecuali revisi itu masih pending.",
+      "regression_test": "Password baru tetap berlaku setelah revisi lama disunting.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-018.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Hash lama pada revisi historis tidak dihapus: tindakan itu tidak dapat dibatalkan dan perlu backup serta persetujuan."
+    },
+    {
+      "id": "SEC-019",
+      "title": "Variabel bootstrap yang tertinggal membuat ulang administrator",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Bootstrap",
+      "source_ids": [
+        "A06-01",
+        "A01-7"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "95-107"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "188-211"
+        }
+      ],
+      "standard": "CWE-1188; ASVS V2.5.4 (sebagian)",
+      "root_cause": "Pemeriksaan keberadaan hanya melihat email master saat ini.",
+      "impact": "Setelah email admin diubah, restart membuat admin baru dengan password awal.",
+      "existing_mitigations": "Dokumentasi meminta variabel dihapus.",
+      "remediation": "Periksa email di semua revisi dan beri peringatan selama variabel masih terisi.",
+      "regression_test": "Admin yang diganti emailnya tidak dibuat ulang; email baru tetap dapat di-bootstrap.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-019.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED WITH NOTES",
+      "notes": "Hapus kedua variabel bootstrap sebelum upgrade: bila email admin sudah diganti dan keduanya masih berisi email lama, service menolak start. Perbaikan tidak berlaku bila revisi yang memuat email lama pernah disunting langsung."
+    },
+    {
+      "id": "SEC-020",
+      "title": "Hak administrator diberikan ulang pada setiap startup",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Bootstrap",
+      "source_ids": [
+        "A06-02"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "109-113"
+        },
+        {
+          "file": "src/db/postgres_security.rs",
+          "lines": "199-216"
+        }
+      ],
+      "standard": "ASVS V4.1.3",
+      "root_cause": "`POSTGRES_BOOTSTRAP_ADMIN_EMAIL` diproses setiap kali service start.",
+      "impact": "Hak yang sudah dicabut kembali setelah restart.",
+      "existing_mitigations": "Dokumentasi meminta variabel dikosongkan.",
+      "remediation": "Beri peringatan; pertimbangkan penanda sekali pakai.",
+      "regression_test": "Tidak ada tes otomatis: hanya teks log yang berubah.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-020.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Hanya peringatan. Penanda sekali pakai mengubah prosedur operasional dan perlu keputusan pemilik."
+    },
+    {
+      "id": "SEC-021",
+      "title": "Contoh konfigurasi berisi password yang dapat dipakai",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Konfigurasi",
+      "source_ids": [
+        "A06-03"
+      ],
+      "locations": [
+        {
+          "file": ".env.postgres.example",
+          "lines": "5"
+        },
+        {
+          "file": ".env.postgres.example",
+          "lines": "23"
+        }
+      ],
+      "standard": "ASVS V2.10.2; CWE-1188",
+      "root_cause": "Placeholder adalah nilai yang sah, sehingga database berjalan dengan password yang diketahui umum.",
+      "impact": "Akses database dengan password contoh bila operator lupa menggantinya.",
+      "existing_mitigations": "Port database Compose hanya terbuka di loopback.",
+      "remediation": "Kosongkan kedua nilai agar Compose menolak start.",
+      "regression_test": "`docker compose config` gagal saat password kosong.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-021.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": ""
+    },
+    {
+      "id": "SEC-022",
+      "title": "Skrip perekam fixture membocorkan password dan menulis data nyata ke path terlacak",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Alat pengembang",
+      "source_ids": [
+        "A06-06"
+      ],
+      "locations": [
+        {
+          "file": "scripts/record-golden.sh",
+          "lines": "16"
+        },
+        {
+          "file": "scripts/record-golden.sh",
+          "lines": "28"
+        },
+        {
+          "file": "scripts/record-golden.sh",
+          "lines": "31"
+        }
+      ],
+      "standard": "ASVS V8.3.1",
+      "root_cause": "Password masuk ke URL dan argumen proses; keluaran ditulis ke `golden/`.",
+      "impact": "Password terbaca di log atau daftar proses, dan data nyata dapat ikut ter-commit.",
+      "existing_mitigations": "`golden/README.md` melarang rekaman produksi.",
+      "remediation": "Kirim password lewat stdin dan tulis keluaran ke `.runtime/golden`.",
+      "regression_test": "Uji terhadap server tiruan: password tidak ada di URL maupun argumen proses.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-022.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Jangan lupa menyalin fixture sintetis secara manual."
+    },
+    {
+      "id": "SEC-023",
+      "title": "GitLab menerbitkan image tanpa pemeriksaan RustSec dan Trivy",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "CI/CD",
+      "source_ids": [
+        "A08-2",
+        "A07-1"
+      ],
+      "locations": [
+        {
+          "file": ".gitlab-ci.yml",
+          "lines": "26-39"
+        },
+        {
+          "file": ".gitlab-ci.yml",
+          "lines": "62-70"
+        }
+      ],
+      "standard": "ASVS V14.2.1, V1.14.3",
+      "root_cause": "Pemeriksaan hanya dipasang di GitHub Actions, sedangkan image diterbitkan GitLab.",
+      "impact": "Image dengan advisory yang sudah diketahui dapat terbit.",
+      "existing_mitigations": "GitHub Actions menjalankan kedua pemeriksaan pada source yang sama.",
+      "remediation": "Jalankan kedua pemeriksaan di GitLab sebelum publikasi.",
+      "regression_test": "Pipeline GitLab setelah patch dipasang.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-023.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": "Tidak dapat diuji di sini: tidak ada GitLab runner dan daemon Docker."
+    },
+    {
+      "id": "SEC-024",
+      "title": "`Dockerfile.postgres` tertinggal dari Dockerfile utama",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Container",
+      "source_ids": [
+        "A08-3"
+      ],
+      "locations": [
+        {
+          "file": "Dockerfile.postgres",
+          "lines": "20"
+        },
+        {
+          "file": "compose.postgres.yaml",
+          "lines": "23"
+        },
+        {
+          "file": "compose.postgres.external.yaml",
+          "lines": "8"
+        }
+      ],
+      "standard": "ASVS V14.1.1",
+      "root_cause": "Dua Dockerfile dipelihara terpisah dan hanya satu yang dipindai.",
+      "impact": "Compose lokal memakai image dasar yang tidak dipatok dan tidak dipindai.",
+      "existing_mitigations": "Hanya memengaruhi build lokal.",
+      "remediation": "Arahkan kedua file Compose ke `Dockerfile`.",
+      "regression_test": "`docker compose config` dan build image.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-024.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Build image tidak diuji di sini. File lama tidak dihapus."
+    },
+    {
+      "id": "SEC-025",
+      "title": "Compose membuka API HTTP di semua interface",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Container",
+      "source_ids": [
+        "A08-5",
+        "A06-07"
+      ],
+      "locations": [
+        {
+          "file": "compose.yaml",
+          "lines": "38"
+        },
+        {
+          "file": "compose.latest.yaml",
+          "lines": "38"
+        },
+        {
+          "file": "compose.1.0.0.yaml",
+          "lines": "38"
+        },
+        {
+          "file": "compose.postgres.yaml",
+          "lines": "41"
+        },
+        {
+          "file": "compose.postgres.external.yaml",
+          "lines": "16"
+        },
+        {
+          "file": "compose.gitlab-postgres.yaml",
+          "lines": "13"
+        }
+      ],
+      "standard": "ASVS V9.1.1",
+      "root_cause": "Port dipublikasikan tanpa alamat host.",
+      "impact": "Token dan password melintas tanpa enkripsi di jaringan yang dapat mencapai host.",
+      "existing_mitigations": "Anjuran HTTPS di `SECURITY.md`.",
+      "remediation": "Bind ke 127.0.0.1 secara default, dengan `HOST_BIND` sebagai pilihan.",
+      "regression_test": "`docker compose config` menampilkan `host_ip: 127.0.0.1`.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-025.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Mengubah default: klien LAN dan reverse proxy di host lain perlu `HOST_BIND`."
+    },
+    {
+      "id": "SEC-026",
+      "title": "Railway CLI dipasang tanpa verifikasi integritas",
+      "severity": "LOW",
+      "confidence": "MEDIUM",
+      "status": "VERIFIED",
+      "component": "CI/CD",
+      "source_ids": [
+        "A08-7"
+      ],
+      "locations": [
+        {
+          "file": ".github/workflows/ci.yml",
+          "lines": "97-102"
+        }
+      ],
+      "standard": "ASVS V10.3.2",
+      "root_cause": "`npm install --global` memasang paket yang mengunduh binary, tanpa checksum di repositori.",
+      "impact": "Paket yang disusupi berjalan di job yang memegang `RAILWAY_TOKEN`.",
+      "existing_mitigations": "Versi dipatok; token hanya diberikan pada langkah tertentu.",
+      "remediation": "Unduh binary rilis dan periksa checksum yang diverifikasi pemilik.",
+      "regression_test": "Job deploy gagal bila checksum berbeda.",
+      "effort": "Kecil",
+      "patch": null,
+      "patch_coverage": "none",
+      "in_combined_patch": false,
+      "patch_review_round_1": null,
+      "patch_review_final": null,
+      "notes": "Checksum harus diperoleh dan diperiksa pemilik; nilainya tidak boleh dikarang."
+    },
+    {
+      "id": "SEC-027",
+      "title": "Peristiwa keamanan tidak mencatat pelaku dan target",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Logging",
+      "source_ids": [
+        "A10-1",
+        "A02-03 (bagian profile)"
+      ],
+      "locations": [
+        {
+          "file": "src/api/request_log.rs",
+          "lines": "7-8"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "50-52"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "64-67"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "126-130"
+        },
+        {
+          "file": "src/api/security.rs",
+          "lines": "29-35"
+        }
+      ],
+      "standard": "ASVS V7.1.4, V7.2.1, V7.2.2",
+      "root_cause": "Log hanya memuat request ID, method, dan template path.",
+      "impact": "Login gagal, penolakan hak, dan perubahan role tidak dapat dikaitkan dengan seseorang.",
+      "existing_mitigations": "Tabel `users` dan `userrole` menyimpan pengubah terakhir.",
+      "remediation": "Catat ID pelaku dan target pada span permintaan, tanpa email.",
+      "regression_test": "ID muncul di log; email dan password tidak.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-027.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": "Kolom pelaku pada tabel profile memerlukan migrasi terpisah. Alamat sumber tidak dicatat."
+    },
+    {
+      "id": "SEC-028",
+      "title": "Reset password tercatat atas nama administrator yang salah",
+      "severity": "LOW",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Jejak audit",
+      "source_ids": [
+        "A10-2",
+        "A02-03"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "1083-1108"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "221-226"
+        }
+      ],
+      "standard": "ASVS V7.1.4, V7.2.2",
+      "root_cause": "`change_password` tidak menerima pelaku dan mempertahankan nilai lama.",
+      "impact": "Database menunjuk admin sebelumnya sebagai pelaku reset.",
+      "existing_mitigations": "Revisi dan waktu perubahan tersimpan.",
+      "remediation": "Teruskan ID pelaku ke repository.",
+      "regression_test": "Dengan dua admin, pelaku yang tercatat di master dan revisi benar.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-028.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": ""
+    },
+    {
+      "id": "SEC-029",
+      "title": "Pemberian hak admin melaporkan sukses walau tidak berpengaruh",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Bootstrap",
+      "source_ids": [
+        "A02-02"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_security.rs",
+          "lines": "340-350"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "109-112"
+        }
+      ],
+      "standard": "Keandalan operasi",
+      "root_cause": "Grant tidak memeriksa hasil akhirnya.",
+      "impact": "Operator mengira pemulihan admin berhasil.",
+      "existing_mitigations": "Sistem gagal ke arah aman.",
+      "remediation": "Periksa hak setelah grant dan beri peringatan.",
+      "regression_test": "Tidak ada tes otomatis: hanya teks log yang berubah.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-029.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": ""
+    },
+    {
+      "id": "SEC-030",
+      "title": "Status respons membedakan akun milik orang lain dari akun yang tidak ada",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Otorisasi",
+      "source_ids": [
+        "A02-04"
+      ],
+      "locations": [
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "668-671"
+        }
+      ],
+      "standard": "ASVS V4.2.1",
+      "root_cause": "Validasi lifecycle berjalan sebelum pemeriksaan pemilik.",
+      "impact": "Pengguna dapat mengetahui bahwa suatu ID akun ada.",
+      "existing_mitigations": "ID berurutan; tidak ada data yang dikembalikan.",
+      "remediation": "Periksa pemilik lebih dahulu.",
+      "regression_test": "Keempat kombinasi menghasilkan 404.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-030.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": ""
+    },
+    {
+      "id": "SEC-031",
+      "title": "Backend selain PostgreSQL tidak memeriksa hak",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Arsitektur",
+      "source_ids": [
+        "A02-07"
+      ],
+      "locations": [
+        {
+          "file": "src/db/mod.rs",
+          "lines": "42-44"
+        },
+        {
+          "file": "src/db/mod.rs",
+          "lines": "85-89"
+        }
+      ],
+      "standard": "ASVS V4.1.5",
+      "root_cause": "Implementasi default pada trait mengizinkan semua pemanggil.",
+      "impact": "Bila backend Oracle diekspos, setiap pengguna dapat memakai endpoint admin.",
+      "existing_mitigations": "Oracle dan memory dinyatakan di luar cakupan produksi.",
+      "remediation": "Tulis peringatan yang jelas di kode dan dokumentasi.",
+      "regression_test": "Tidak berlaku (dokumentasi).",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-031.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Hanya dokumentasi. Jalur Oracle tidak dapat dikompilasi di sini."
+    },
+    {
+      "id": "SEC-032",
+      "title": "Karakter NUL dan nilai di luar rentang menghasilkan 500",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Penanganan error",
+      "source_ids": [
+        "A03-5"
+      ],
+      "locations": [
+        {
+          "file": "src/api/routes.rs",
+          "lines": "42"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "109"
+        },
+        {
+          "file": "src/api/security.rs",
+          "lines": "37-41"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "535"
+        }
+      ],
+      "standard": "ASVS V7.4.1",
+      "root_cause": "Kesalahan data PostgreSQL (SQLSTATE kelas 22) tidak dipetakan.",
+      "impact": "Kesalahan klien tampak sebagai gangguan server dan mengotori pemantauan.",
+      "existing_mitigations": "Respons tidak membocorkan detail.",
+      "remediation": "Kembalikan 400.",
+      "regression_test": "NUL pada login dan nama akun menghasilkan 400.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-032.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": ""
+    },
+    {
+      "id": "SEC-033",
+      "title": "Keunikan email master tidak ditegakkan database",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Database",
+      "source_ids": [
+        "A05-4"
+      ],
+      "locations": [
+        {
+          "file": "migrations/postgres/0001_initial.sql",
+          "lines": "51"
+        },
+        {
+          "file": "src/db/postgres_impl.rs",
+          "lines": "595-600"
+        }
+      ],
+      "standard": "ASVS V1.11.1",
+      "root_cause": "Indeks email tidak unik; keunikan hanya dijaga aplikasi.",
+      "impact": "Penulisan di luar aplikasi dapat membuat duplikat, dan login kedua akun itu gagal.",
+      "existing_mitigations": "Advisory lock per email pada jalur aplikasi.",
+      "remediation": "Tambahkan indeks unik parsial setelah data diperiksa.",
+      "regression_test": "Penyisipan duplikat ditolak; jumlah migrasi menjadi 5.",
+      "effort": "Kecil; perlu cek data",
+      "patch": "security/patches/SEC-033.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": false,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "TIDAK masuk ALL_SECURITY_FIXES.patch. Bila ada duplikat, migrasi gagal dan service tidak start."
+    },
+    {
+      "id": "SEC-034",
+      "title": "Empat dependency langsung tidak dipakai",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Dependency",
+      "source_ids": [
+        "A07-4"
+      ],
+      "locations": [
+        {
+          "file": "Cargo.toml",
+          "lines": "35"
+        },
+        {
+          "file": "Cargo.toml",
+          "lines": "42"
+        },
+        {
+          "file": "Cargo.toml",
+          "lines": "61-62"
+        },
+        {
+          "file": "src/auth.rs",
+          "lines": "11"
+        }
+      ],
+      "standard": "ASVS V14.2.2",
+      "root_cause": "Sisa kode lama.",
+      "impact": "Permukaan supply chain lebih besar daripada yang dibutuhkan.",
+      "existing_mitigations": "RustSec memeriksa lockfile.",
+      "remediation": "Hapus dari manifest dan lockfile.",
+      "regression_test": "Build dan seluruh tes tetap lulus.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-034.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Feature `oracle` tidak dibangun; pencarian tidak menemukan pemakaian di sana."
+    },
+    {
+      "id": "SEC-035",
+      "title": "Beberapa image dirujuk dengan tag yang dapat berubah",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Container",
+      "source_ids": [
+        "A08-4"
+      ],
+      "locations": [
+        {
+          "file": "Dockerfile",
+          "lines": "3"
+        },
+        {
+          "file": ".gitlab-ci.yml",
+          "lines": "27"
+        },
+        {
+          "file": ".gitlab-ci.yml",
+          "lines": "44"
+        },
+        {
+          "file": "compose.yaml",
+          "lines": "4"
+        },
+        {
+          "file": ".github/workflows/ci.yml",
+          "lines": "24"
+        }
+      ],
+      "standard": "ASVS V10.3.2",
+      "root_cause": "Tag dipakai tanpa digest.",
+      "impact": "Build yang sama dapat memakai isi image yang berbeda.",
+      "existing_mitigations": "Image runtime utama sudah dipatok digest.",
+      "remediation": "Patok digest dan pasang pembaruan otomatis.",
+      "regression_test": "Build ulang dengan digest.",
+      "effort": "Kecil",
+      "patch": null,
+      "patch_coverage": "none",
+      "in_combined_patch": false,
+      "patch_review_round_1": null,
+      "patch_review_final": null,
+      "notes": "Digest harus diambil dari registry, yang tidak diakses. Tanpa pembaruan otomatis, digest membekukan patch keamanan."
+    },
+    {
+      "id": "SEC-036",
+      "title": "Upload gagal pada Compose yang read-only",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Container",
+      "source_ids": [
+        "A08-8"
+      ],
+      "locations": [
+        {
+          "file": "compose.yaml",
+          "lines": "40-42"
+        },
+        {
+          "file": "Dockerfile",
+          "lines": "41-42"
+        },
+        {
+          "file": "src/api/upload.rs",
+          "lines": "157"
+        }
+      ],
+      "standard": "Cacat fungsional",
+      "root_cause": "Filesystem read-only tanpa volume untuk `/app/uploads`.",
+      "impact": "Upload selalu gagal pada deployment Compose.",
+      "existing_mitigations": "Gagal ke arah aman.",
+      "remediation": "Pasang volume upload dan perluas smoke test.",
+      "regression_test": "Smoke test upload dengan `--read-only`.",
+      "effort": "Kecil",
+      "patch": null,
+      "patch_coverage": "none",
+      "in_combined_patch": false,
+      "patch_review_round_1": null,
+      "patch_review_final": null,
+      "notes": "Bukan masalah keamanan, dan perbaikannya perlu smoke test Docker yang tidak tersedia di sini."
+    },
+    {
+      "id": "SEC-037",
+      "title": "`SHA256SUMS` tidak sesuai dengan isi repositori",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Rilis",
+      "source_ids": [
+        "A08-9",
+        "A06-08"
+      ],
+      "locations": [
+        {
+          "file": "SHA256SUMS",
+          "lines": "1"
+        },
+        {
+          "file": "docs/OPEN-SOURCE-RELEASE.md",
+          "lines": "21"
+        }
+      ],
+      "standard": "NIST SSDF PS.2",
+      "root_cause": "Manifest dibuat untuk snapshot 1.0.0 dan tidak diperbarui.",
+      "impact": "Pemeriksaan integritas gagal pada checkout yang sah, sehingga peringatannya diabaikan.",
+      "existing_mitigations": "Git menyimpan integritas source.",
+      "remediation": "Jelaskan cakupan manifest dan buat ulang pada setiap rilis.",
+      "regression_test": "Tidak berlaku (dokumentasi).",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-037.patch",
+      "patch_coverage": "partial",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "Manifest tidak dibuat ulang; itu bagian dari proses rilis."
+    },
+    {
+      "id": "SEC-038",
+      "title": "Penyebab error 500 tidak dicatat",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Logging",
+      "source_ids": [
+        "A10-3"
+      ],
+      "locations": [
+        {
+          "file": "src/api/routes.rs",
+          "lines": "163"
+        },
+        {
+          "file": "src/api/routes.rs",
+          "lines": "185"
+        },
+        {
+          "file": "src/api/security.rs",
+          "lines": "42"
+        },
+        {
+          "file": "src/api/auth_middleware.rs",
+          "lines": "48"
+        }
+      ],
+      "standard": "ASVS V7.1.4",
+      "root_cause": "`Err(_)` membuang error.",
+      "impact": "Gangguan database dan serangan sulit dibedakan saat insiden.",
+      "existing_mitigations": "Request ID dan status tercatat.",
+      "remediation": "Catat SQLSTATE, tabel, dan constraint tanpa pesan database.",
+      "regression_test": "Kode muncul di log, nilai baris tidak.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-038.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED WITH NOTES",
+      "patch_review_final": "APPROVED",
+      "notes": ""
+    },
+    {
+      "id": "SEC-039",
+      "title": "Pengguna biasa menerima identitas administrator pengubah terakhir",
+      "severity": "INFORMATIONAL",
+      "confidence": "MEDIUM",
+      "status": "VERIFIED",
+      "component": "Privasi",
+      "source_ids": [
+        "A10-4"
+      ],
+      "locations": [
+        {
+          "file": "src/api/routes.rs",
+          "lines": "176-183"
+        },
+        {
+          "file": "src/db/postgres_security_graph.rs",
+          "lines": "193-207"
+        }
+      ],
+      "standard": "ASVS V8.3.4 (sebagian)",
+      "root_cause": "DTO lama menyertakan objek `lastUpdateUser`.",
+      "impact": "Nama dan email admin terlihat oleh pengguna yang datanya ia ubah.",
+      "existing_mitigations": "Field kredensial selalu `null`.",
+      "remediation": "Kosongkan nilainya untuk pemohon tanpa level 2.",
+      "regression_test": "Kunci JSON tetap; nilai kosong bagi pengguna biasa.",
+      "effort": "Kecil",
+      "patch": null,
+      "patch_coverage": "none",
+      "in_combined_patch": false,
+      "patch_review_round_1": null,
+      "patch_review_final": null,
+      "notes": "Mengubah isi respons lama; pemilik perlu memastikan frontend tidak menampilkannya."
+    },
+    {
+      "id": "SEC-040",
+      "title": "File log dibuat dengan izin default",
+      "severity": "INFORMATIONAL",
+      "confidence": "HIGH",
+      "status": "VERIFIED",
+      "component": "Logging",
+      "source_ids": [
+        "A10-5"
+      ],
+      "locations": [
+        {
+          "file": "src/util/logging.rs",
+          "lines": "29-33"
+        }
+      ],
+      "standard": "ASVS V7.3.3",
+      "root_cause": "`OpenOptions` memakai umask proses.",
+      "impact": "Pengguna lokal lain dapat membaca log.",
+      "existing_mitigations": "Log produksi memakai stdout.",
+      "remediation": "Buat file baru dengan mode 0600.",
+      "regression_test": "Mode file baru 0600 dan isi ditambahkan di akhir.",
+      "effort": "Kecil",
+      "patch": "security/patches/SEC-040.patch",
+      "patch_coverage": "full",
+      "in_combined_patch": true,
+      "patch_review_round_1": "APPROVED",
+      "patch_review_final": "APPROVED",
+      "notes": "File yang sudah ada perlu di-`chmod` operator."
+    }
+  ],
+  "rejected": [
+    {
+      "source_id": "A02-05",
+      "status": "FALSE POSITIVE",
+      "confidence": "MEDIUM",
+      "title": "Update user ke ID revisi mengembalikan 200",
+      "reason": "Perilaku ini disengaja dan diuji (`tests/postgres_repository.rs:443-452`). Hanya admin level 4 yang dapat memakainya."
+    },
+    {
+      "source_id": "A02-06",
+      "status": "FALSE POSITIVE",
+      "confidence": "MEDIUM",
+      "title": "Pemeriksaan hak di luar transaksi tulis",
+      "reason": "Hak diperiksa di database pada setiap permintaan. Jendela waktunya setara dengan permintaan yang sudah berjalan, dan hal itu didokumentasikan."
+    },
+    {
+      "source_id": "A04-7",
+      "status": "FALSE POSITIVE",
+      "confidence": "HIGH",
+      "title": "Readiness terbuka untuk publik",
+      "reason": "Probe ini terdokumentasi, hanya membaca satu primary key, dan dibatasi 3 detik. Bebannya setara dengan path lain yang tidak dikenal."
+    },
+    {
+      "source_id": "A07-3",
+      "status": "FALSE POSITIVE",
+      "confidence": "HIGH",
+      "title": "Empat advisory pada lockfile",
+      "reason": "`rsa`, `libsqlite3-sys`, `chrono`, dan `paste` tidak dikompilasi ke build produksi PostgreSQL."
+    },
+    {
+      "source_id": "A09-2",
+      "status": "FALSE POSITIVE",
+      "confidence": "MEDIUM",
+      "title": "CORS menerima origin `http://`",
+      "reason": "Origin hanya berasal dari allowlist yang ditulis operator. Isi allowlist produksi perlu dicek operator."
+    },
+    {
+      "source_id": "A09-1",
+      "status": "ALREADY MITIGATED",
+      "confidence": "HIGH",
+      "title": "Kredensial login dapat dikirim lewat query string",
+      "reason": "Kompatibilitas ini disengaja. Query tidak masuk log aplikasi, dan `SECURITY.md` menganjurkan form body."
+    },
+    {
+      "source_id": "A07-2",
+      "status": "ALREADY MITIGATED",
+      "confidence": "MEDIUM",
+      "title": "Tidak ada pemindaian dependency terjadwal",
+      "reason": "Prosedur menjalankan ulang CI sudah tertulis di `SECURITY.md:63`. Trigger terjadwal bersifat opsional."
+    },
+    {
+      "source_id": "A05-6",
+      "status": "NEEDS MANUAL REVIEW",
+      "confidence": "MEDIUM",
+      "title": "Enkripsi backup dan penyimpanan",
+      "reason": "Repositori hanya meminta backup dibuat. Enkripsi, retensi, dan uji pemulihannya hanya dapat diperiksa operator."
+    }
+  ]
+}

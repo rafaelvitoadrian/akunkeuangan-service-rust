@@ -62,7 +62,7 @@ jobs:
       - name: PostgreSQL integration tests
         run: cargo test --locked --no-default-features --features postgres --test postgres_repository -- --ignored
       - name: Build runtime image
-        run: docker build --build-arg VERSION=1.0.0 -t akunkeuangan-rs:ci .
+        run: docker build --build-arg VERSION=1.0.1 -t akunkeuangan-rs:ci .
       - name: Check final image OS advisories
         run: sh scripts/scan-runtime.sh akunkeuangan-rs:ci
       - name: Smoke test final image

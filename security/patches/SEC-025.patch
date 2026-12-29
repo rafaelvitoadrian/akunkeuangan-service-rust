@@ -1,0 +1,117 @@
+diff --git a/.env.opensource.example b/.env.opensource.example
+index 61e36e0..6b30652 100644
+--- a/.env.opensource.example
++++ b/.env.opensource.example
+@@ -2,6 +2,8 @@
+ POSTGRES_DB=akunkeuangan
+ POSTGRES_USER=akunkeuangan
+ POSTGRES_PASSWORD=
++# The API has no TLS. Use 0.0.0.0 only behind a TLS proxy or on a trusted network.
++HOST_BIND=127.0.0.1
+ HOST_PORT=9091
+ APP_UTC_OFFSET_MINUTES=420
+ RUST_LOG=info
+diff --git a/.env.postgres.example b/.env.postgres.example
+index 4aa8ca9..b0d9738 100644
+--- a/.env.postgres.example
++++ b/.env.postgres.example
+@@ -22,6 +22,8 @@ POSTGRES_USER=akunkeuangan
+ # Keep in sync with DATABASE_PASSWORD when running the Rust binary on Windows.
+ POSTGRES_PASSWORD='change_me'
+ POSTGRES_HOST_PORT=5432
++# The API has no TLS. Use 0.0.0.0 only behind a TLS proxy or on a trusted network.
++HOST_BIND=127.0.0.1
+ HOST_PORT=9091
+ # Uncomment to pull the PostgreSQL variant built by GitLab:
+ # AKUN_POSTGRES_IMAGE=registry.gitlab.com/group/project:postgres-latest
+diff --git a/README.md b/README.md
+index 5b0a3a3..d4ab50f 100644
+--- a/README.md
++++ b/README.md
+@@ -46,6 +46,8 @@ whose immutability must be enforced in registry policy. Back up PostgreSQL
+ before upgrades; downgrading an image does not undo schema migrations.
+ 
+ API: http://localhost:9091; readiness: http://localhost:9091/health/ready.
++Compose listens on 127.0.0.1 only, because the API itself has no TLS. To serve
++other hosts, use a TLS reverse proxy on this machine or set `HOST_BIND`.
+ 
+ ```powershell
+ docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml logs -f akunkeuangan-rs
+diff --git a/compose.1.0.0.yaml b/compose.1.0.0.yaml
+index 213fbb5..22550ed 100644
+--- a/compose.1.0.0.yaml
++++ b/compose.1.0.0.yaml
+@@ -35,7 +35,7 @@ services:
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     init: true
+     read_only: true
+     tmpfs:
+diff --git a/compose.gitlab-postgres.yaml b/compose.gitlab-postgres.yaml
+index 6e8fd6c..719aabb 100644
+--- a/compose.gitlab-postgres.yaml
++++ b/compose.gitlab-postgres.yaml
+@@ -10,7 +10,7 @@ services:
+       SERVER_PORT: "9091"
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     restart: unless-stopped
+     init: true
+     read_only: true
+diff --git a/compose.latest.yaml b/compose.latest.yaml
+index 3a5a4be..104b985 100644
+--- a/compose.latest.yaml
++++ b/compose.latest.yaml
+@@ -35,7 +35,7 @@ services:
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     init: true
+     read_only: true
+     tmpfs:
+diff --git a/compose.postgres.external.yaml b/compose.postgres.external.yaml
+index d4e4dbd..fc64daf 100644
+--- a/compose.postgres.external.yaml
++++ b/compose.postgres.external.yaml
+@@ -13,7 +13,7 @@ services:
+       SERVER_PORT: "9091"
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     restart: unless-stopped
+     init: true
+     read_only: true
+diff --git a/compose.postgres.yaml b/compose.postgres.yaml
+index b8235f6..596c45f 100644
+--- a/compose.postgres.yaml
++++ b/compose.postgres.yaml
+@@ -38,7 +38,7 @@ services:
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     restart: unless-stopped
+     init: true
+     read_only: true
+diff --git a/compose.yaml b/compose.yaml
+index 3a5a4be..104b985 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -35,7 +35,7 @@ services:
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     init: true
+     read_only: true
+     tmpfs:

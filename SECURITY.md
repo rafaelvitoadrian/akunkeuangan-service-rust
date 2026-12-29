@@ -1,6 +1,7 @@
 # Security reporting
 
-Version 1.0.x is the current release line. No support SLA is offered.
+Version 1.0.1 or later is supported. Version 1.0.0 lacks ownership and
+permission checks and must not be deployed. No support SLA is offered.
 Report vulnerabilities privately using the hosting platform's confidential
 issue/security advisory feature. If it is unavailable, ask the maintainer
 for a private reporting channel without posting exploit details or secrets.
@@ -10,13 +11,17 @@ access tokens or database dumps in public issues or merge requests.
 
 The PostgreSQL service keeps the legacy user response keys `password`,
 `pwdHash` and `salt` with null values. New passwords use Argon2id for both login routes.
+New passwords need at least 12 characters; shorter ones return 400. Existing
+shorter passwords still work for login until they are changed.
 On the first verified legacy login, PostgreSQL upgrades the master and
 its current effective revision to Argon2id in a single transaction.
 A stale concurrent login must retry. Dormant accounts require login
 or an administrator-assisted password reset to complete migration.
 Historical revisions may retain earlier hashes. Do not roll back to
 a binary without Argon2id support after setting new passwords. Use HTTPS and send login fields via a
-form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
+form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Without a client address, one anonymous client can use up the overall limit.
+If a trusted proxy always overwrites a client address header, set `LOGIN_CLIENT_IP_HEADER` to its name (for example `x-real-ip`)
+to add a limit of 30 attempts per client. The value must be an address without a port; anything else keeps only the overall limit. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
 startup, so run one replica and sign in again after each deployment.
 Password, activation and identity changes rotate the PostgreSQL session
 generation at commit. All prior tokens fail on the next protected request.
@@ -40,14 +45,17 @@ always verifies with its in-memory key.
   roles return 409. Deactivating a profile preserves its role links.
 - UserAccount level 4 is required for user administration, role/profile
   writes, global audit and integration reads, GET `/admin` and file upload.
-  Users can change their own password. Upload also requires a configured
+  Users can change their own password. A `currentPassword` field is verified
+  when sent; set `REQUIRE_CURRENT_PASSWORD=true` to make it mandatory once
+  the frontend sends it (any value except `false` or empty enables it). Upload also requires a configured
   role header. Files in the default container directory are ephemeral.
 - GET `/admin` checks administrator access using the existing JSON keys.
   Unsupported mutations return 405. The integration endpoint reports a
   count only. External JMS delivery is outside this implementation.
 
-Use PostgreSQL in production. Memory fixtures and Oracle are outside the
-scope of these PostgreSQL checks. Keep database backups and test restores.
+Use PostgreSQL in production. The memory and Oracle backends do not enforce
+`UserAccount` permissions: any signed-in user can call administrator endpoints.
+They are outside the scope of these PostgreSQL checks. Keep database backups and test restores.
 
 ## OWASP Top 10 (2025) control review
 

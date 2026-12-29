@@ -39,7 +39,8 @@ pub async fn login(
             password_present = params.contains_key("password"),
             "login rejected: missing email/password parameters; use query parameters or application/x-www-form-urlencoded (JSON body is not a login parameter source)");
     }
-    let Some(email) = params.get("email") else {
+    // PostgreSQL text cannot hold NUL; reject it here instead of failing the query.
+    let Some(email) = params.get("email").filter(|v| !v.contains('\0')) else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/login");
     };
     let Some(password) = params.get("password") else {
@@ -47,7 +48,8 @@ pub async fn login(
     };
 
     // Both login versions use the same Argon2id store after migration.
-    if !super::login_limit::allow(email) {
+    if !super::login_limit::allow_from(&headers, email) {
+        tracing::warn!("login rejected: rate limited");
         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
     }
     let authenticated = match state
@@ -55,12 +57,14 @@ pub async fn login(
         .login_session(email, password, false)
         .await {
             Ok(value)=>value,
-            Err(_) => {
-                tracing::error!("request operation failed");
+            Err(error) => {
+                errors::log_failure(&error);
                 return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/login");
             },
         };
 
+    // Same lookup for every outcome; an unknown email leaves the field empty.
+    super::request_log::record_id("target_id", actor_ident(&state, email).await);
     let Some(version) = authenticated else {
         tracing::warn!("login rejected: invalid credentials");
         return errors::login_invalid_credentials();
@@ -106,23 +110,27 @@ pub async fn loginv2(
             password_present = params.contains_key("password"),
             "login rejected: missing email/password parameters; use query parameters or application/x-www-form-urlencoded (JSON body is not a login parameter source)");
     }
-    let Some(email) = params.get("email") else {
+    // PostgreSQL text cannot hold NUL; reject it here instead of failing the query.
+    let Some(email) = params.get("email").filter(|v| !v.contains('\0')) else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/loginv2");
     };
     let Some(password) = params.get("password") else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/loginv2");
     };
 
-    if !super::login_limit::allow(email) {
+    if !super::login_limit::allow_from(&headers, email) {
+        tracing::warn!("login rejected: rate limited");
         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
     }
     let authenticated = match state.repo.login_session(email, password, true).await {
         Ok(value)=>value,
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/loginv2");
         },
     };
+    // Same lookup for every outcome; an unknown email leaves the field empty.
+    super::request_log::record_id("target_id", actor_ident(&state, email).await);
     let Some(version) = authenticated else {
         tracing::warn!("login rejected: invalid credentials");
         // Berbeda dari /login: 400 + {"response": ...}
@@ -160,8 +168,8 @@ pub async fn user_get_all(State(state): State<S>,Extension(actor):Extension<Auth
     }
     match state.repo.fetch_all_user_models().await {
         Ok(models) => Json(json!(models)).into_response(),
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v2/user")
         },
     }
@@ -182,8 +190,8 @@ pub async fn user_get_by_id(State(state): State<S>, Extension(actor): Extension<
         Ok(Some(user)) if user["revisionState"]["deleted"] == true || !user["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
         Ok(Some(user)) => user_response(&state,user,original.0.path()).await,
         Ok(None) => errors::empty_body(StatusCode::OK),
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("/api/v2/user/{}", id))
         },
     }
@@ -198,9 +206,15 @@ pub async fn user_create(State(state): State<S>, Extension(actor): Extension<Aut
     if let Err(error)=state.repo.require_function(&actor.0,"UserAccount",4).await {
         return super::security::failure(error,"/api/v2/user");
     }
+    if user.password.as_deref().is_none_or(crate::auth::password_too_short) {
+        return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user");
+    }
     user.actor_ident=actor_ident(&state,&actor.0).await;
     match state.repo.create_user_model(user).await {
-        Ok(created) => Json(created).into_response(),
+        Ok(created) => {
+            super::request_log::record_id("target_id", created["ident"].as_i64());
+            Json(created).into_response()
+        }
         Err(e) => super::security::failure(e, "/api/v2/user"),
     }
 }
@@ -212,18 +226,25 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user/change-password"),
     };
     let path = "/api/v2/user/change-password";
+    super::request_log::record_id("target_id", req.ident_user);
     let (Some(id), Some(password)) = (req.ident_user, req.new_password) else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
     };
     if id <= 0 || password.trim().is_empty() {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
     }
-    if actor_ident(&state, &actor.0).await != Some(id) {
+    let actor_id = actor_ident(&state, &actor.0).await;
+    if actor_id != Some(id) {
         if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
             return super::security::failure(e, path);
         }
+    } else if let Some(response) = reject_current_password(&state, &actor.0, req.current_password.as_deref(), path).await {
+        return response;
     }
-    match state.repo.change_password(id, &password)
+    if crate::auth::password_too_short(&password) {
+        return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+    }
+    match state.repo.change_password_as(id, &password, actor_id)
         .await
     {
         Ok(mut updated) => {
@@ -233,6 +254,25 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
             Json(updated).into_response()
         }
         Err(e) => super::security::failure(e, path),
+    }
+}
+
+/// A session alone must not be enough to take over the account. The password is
+/// checked whenever it is sent; REQUIRE_CURRENT_PASSWORD=true makes it mandatory.
+async fn reject_current_password(state: &S, email: &str, current: Option<&str>, path: &str) -> Option<Response> {
+    let Some(current) = current else {
+        if crate::config::require_current_password() {
+            return Some(errors::whitelabel_error(StatusCode::BAD_REQUEST, path));
+        }
+        return None;
+    };
+    if !super::login_limit::allow(email) {
+        return Some(errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, path));
+    }
+    match state.repo.login_session(email, current, true).await {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(errors::whitelabel_error(StatusCode::BAD_REQUEST, path)),
+        Err(e) => Some(super::security::failure(e, path)),
     }
 }
 
@@ -246,8 +286,15 @@ pub async fn user_update(State(state): State<S>, Extension(actor): Extension<Aut
     if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
         return super::security::failure(e, "/api/v2/user");
     }
+    // An absent or empty password keeps the stored one.
+    if user.password.as_deref().is_some_and(|p| !p.is_empty() && crate::auth::password_too_short(p)) {
+        return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user");
+    }
     match state.repo.update_user_model(user).await {
-        Ok(updated) => Json(updated).into_response(),
+        Ok(updated) => {
+            super::request_log::record_id("target_id", updated["ident"].as_i64());
+            Json(updated).into_response()
+        }
         Err(e) => super::security::failure(e, "/api/v2/user"),
     }
 }
@@ -264,6 +311,7 @@ pub async fn user_delete(State(state): State<S>, Extension(actor): Extension<Aut
     let Ok(Path(id)) = id else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, original.0.path());
     };
+    super::request_log::record_id("target_id", Some(id));
     match state.repo.remove_user(&actor.0, id).await {
         Ok(true) => (StatusCode::OK, Json(true)).into_response(),
         Ok(false) => errors::empty_body(StatusCode::NOT_FOUND),
@@ -299,8 +347,8 @@ pub async fn akun_get_by_id(State(state): State<S>, Extension(actor): Extension<
         Ok(Some(akun)) if akun["idUser"] != owner || !akun["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
         Ok(Some(akun)) => (StatusCode::OK, Json(akun)).into_response(),
         Ok(None) => errors::empty_body(StatusCode::OK),
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("/api/v1/akunkeuangan/{}", id))
         },
     }
@@ -370,8 +418,8 @@ pub async fn category_lists(
     let email = user.0;
     match state.repo.fetch_categories(id_akun, &email).await {
         Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "data": list, "IdAkun": id_akun }))).into_response(),
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/lists")
         },
     }
@@ -393,8 +441,8 @@ pub async fn category_detail(
     match state.repo.fetch_category_detail(id_akun, id_c, &email).await {
         Ok(Some(cat)) => (StatusCode::OK, Json(cat)).into_response(),
         Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/category/detail"),
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/detail")
         },
     }
@@ -437,8 +485,8 @@ pub async fn tk_lists(
     let email = user.0;
     match state.repo.fetch_transaksi_list_json(id_akun, &email).await {
         Ok(bytes) => (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/lists")
         },
     }
@@ -460,8 +508,8 @@ pub async fn tk_detail(
     match state.repo.fetch_transaksi_detail(id_akun, id_tk, &email).await {
         Ok(Some(data)) => (StatusCode::OK, Json(serde_json::json!({ "data": data, "IdAkun": id_akun }))).into_response(),
         Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/transaksikeuangan/detail"),
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/detail")
         },
     }
@@ -512,8 +560,8 @@ pub async fn integration_check(State(state): State<S>, Extension(actor): Extensi
             )
                 .into_response()
         }
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/integration")
         },
     }
@@ -532,7 +580,7 @@ pub async fn event_entries(
     Query(params): Query<HashMap<String, String>>,
     State(state): State<S>,
 ) -> Response {
-    let Some(event_id) = params.get("eventId") else {
+    let Some(event_id) = params.get("eventId").filter(|v| !v.contains('\0')) else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/event/evententries");
     };
     if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
@@ -549,8 +597,8 @@ pub async fn event_entries(
             )
                 .into_response()
         }
-        Err(_) => {
-            tracing::error!("request operation failed");
+        Err(error) => {
+            errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/event/evententries")
         },
     }

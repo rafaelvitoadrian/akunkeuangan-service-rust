@@ -91,6 +91,14 @@ pub fn file_transfer() -> &'static FileTransferConfig {
     FILE_TRANSFER.get_or_init(FileTransferConfig::from_env)
 }
 
+/// REQUIRE_CURRENT_PASSWORD=true: changing your own password needs currentPassword.
+/// Off by default because existing clients do not send that field. Any value other
+/// than false turns it on, so a typo does not silently disable the check.
+pub fn require_current_password() -> bool {
+    static REQUIRED: OnceLock<bool> = OnceLock::new();
+    *REQUIRED.get_or_init(|| std::env::var("REQUIRE_CURRENT_PASSWORD").is_ok_and(|v| !matches!(v.trim(), "" | "false")))
+}
+
 /// Inisialisasi eksplisit (dipanggil main agar env sudah final).
 pub fn init() {
     let _ = file_transfer();

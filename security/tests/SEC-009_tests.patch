@@ -1,0 +1,25 @@
+diff --git a/src/security.rs b/src/security.rs
+index 6c8caa6..593e0d8 100644
+--- a/src/security.rs
++++ b/src/security.rs
+@@ -353,6 +353,20 @@ mod tests {
+         assert_eq!(profile.user_roles[0].ident_user_role, 7);
+     }
+     #[test]
++    fn sparse_nested_indexes_share_one_growth_budget() {
++        // Every pair creates up to 512 slots from about 50 bytes.
++        let sparse = |pairs: usize| (0..pairs)
++            .map(|i| format!("userRoles[{}].userRoleFunctions[255].accessLevel.x{}=1", i % 256, i))
++            .collect::<Vec<_>>().join("&");
++        let over_budget = |pairs| bind_form::<ProfileRequest>(None, &sparse(pairs), true)
++            .is_err_and(|e| e.to_string().contains("auto-grow budget"));
++        assert!(!over_budget(100));
++        assert!(over_budget(256));
++        // A complete form at the existing index limit still binds.
++        let dense = (0..256).map(|i| format!("userRoles[{i}].identUserRole={i}")).collect::<Vec<_>>().join("&");
++        assert_eq!(bind_form::<ProfileRequest>(None, &dense, true).unwrap().user_roles.len(), 256);
++    }
++    #[test]
+     fn invalid_forms_fail_before_repository_and_full_dtos_roundtrip() {
+         for form in [
+             "internal=maybe",

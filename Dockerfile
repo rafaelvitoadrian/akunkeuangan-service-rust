@@ -16,7 +16,7 @@ COPY golden ./golden
 RUN cargo build --locked --release --no-default-features --features postgres
 
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
-ARG VERSION=1.0.0
+ARG VERSION=1.0.1
 ARG VCS_REF=unknown
 ARG SOURCE=https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
 LABEL org.opencontainers.image.title="akunkeuangan-service-rust" \

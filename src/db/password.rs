@@ -15,6 +15,14 @@ pub async fn encode(password: &str) -> Result<String> {
     }).await?
 }
 
+/// Spend the same work when there is no usable hash, so response time does not
+/// reveal which accounts exist.
+pub async fn verify_absent(password: &str) -> Result<()> {
+    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let hash = HASH.get_or_try_init(|| encode("unused")).await?.clone();
+    verify(password, hash).await.map(|_| ())
+}
+
 pub async fn verify(password: &str, encoded: String) -> Result<bool> {
     let permit = SLOTS.acquire().await?;
     let input = password.to_owned();

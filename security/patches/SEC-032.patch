@@ -1,0 +1,80 @@
+diff --git a/src/api/routes.rs b/src/api/routes.rs
+index 5f15b73..bad160c 100644
+--- a/src/api/routes.rs
++++ b/src/api/routes.rs
+@@ -39,7 +39,8 @@ pub async fn login(
+             password_present = params.contains_key("password"),
+             "login rejected: missing email/password parameters; use query parameters or application/x-www-form-urlencoded (JSON body is not a login parameter source)");
+     }
+-    let Some(email) = params.get("email") else {
++    // PostgreSQL text cannot hold NUL; reject it here instead of failing the query.
++    let Some(email) = params.get("email").filter(|v| !v.contains('\0')) else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/login");
+     };
+     let Some(password) = params.get("password") else {
+@@ -106,7 +107,8 @@ pub async fn loginv2(
+             password_present = params.contains_key("password"),
+             "login rejected: missing email/password parameters; use query parameters or application/x-www-form-urlencoded (JSON body is not a login parameter source)");
+     }
+-    let Some(email) = params.get("email") else {
++    // PostgreSQL text cannot hold NUL; reject it here instead of failing the query.
++    let Some(email) = params.get("email").filter(|v| !v.contains('\0')) else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/loginv2");
+     };
+     let Some(password) = params.get("password") else {
+@@ -532,7 +534,7 @@ pub async fn event_entries(
+     Query(params): Query<HashMap<String, String>>,
+     State(state): State<S>,
+ ) -> Response {
+-    let Some(event_id) = params.get("eventId") else {
++    let Some(event_id) = params.get("eventId").filter(|v| !v.contains('\0')) else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/event/evententries");
+     };
+     if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+diff --git a/src/api/security.rs b/src/api/security.rs
+index ba920c8..2834c6f 100644
+--- a/src/api/security.rs
++++ b/src/api/security.rs
+@@ -38,6 +38,10 @@ pub fn failure(error: anyhow::Error, path: &str) -> Response {
+         if db.is_unique_violation() || db.is_foreign_key_violation() {
+             return errors::whitelabel_error(StatusCode::CONFLICT, path);
+         }
++        // Class 22 is a data exception: the client sent a value the column cannot hold.
++        if db.code().is_some_and(|code| code.starts_with("22")) {
++            return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
++        }
+     }
+     tracing::error!("security operation failed");
+     errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, path)
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..6c00eba 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -516,6 +516,27 @@ async fn send(
+     (status, serde_json::from_slice(&data).unwrap_or(Value::Null))
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn unusable_text_is_a_client_error() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    repo.bootstrap_user("owner@example.test", "initial-password").await.unwrap();
++    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
++    for path in ["/api/v1/user/login", "/api/v1/user/loginv2"] {
++        let (status, body) = send(&app, "POST", path, None, "email=owner%00%40example.test&password=x", "application/x-www-form-urlencoded").await;
++        assert_eq!((status, &body["status"]), (StatusCode::BAD_REQUEST, &json!(400)), "{path}");
++    }
++    repo.grant_security_admin("owner@example.test").await.unwrap();
++    let token = signed(&repo, "owner@example.test").await;
++    assert_eq!(send(&app, "GET", "/event/evententries?eventId=a%00b", Some(&token), "", "application/json").await.0, StatusCode::BAD_REQUEST);
++    let body = r#"{"name":"a\u0000b","accountType":1,"lifecycleEntity":{"identActivationType":1}}"#;
++    assert_eq!(send(&app, "POST", "/api/v1/akunkeuangan", Some(&token), body, "application/json").await.0, StatusCode::BAD_REQUEST);
++    drop(app);
++    drop(repo);
++    db.finish().await;
++}
++
+ async fn signed(repo:&PostgresRepo,email: &str) -> String {
+     auth::session_token(
+         email,

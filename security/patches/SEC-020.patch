@@ -1,0 +1,12 @@
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..f602115 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -108,6 +108,7 @@ impl PostgresRepo {
+         }
+         if let Ok(email)=std::env::var("POSTGRES_BOOTSTRAP_ADMIN_EMAIL") {
+             if !email.trim().is_empty() {
++                tracing::warn!("POSTGRES_BOOTSTRAP_ADMIN_EMAIL is set and grants administrator rights again at every start; remove it after provisioning");
+                 repo.grant_security_admin(&email).await?;
+                 tracing::info!("explicit PostgreSQL security administrator assignment ready");
+             }

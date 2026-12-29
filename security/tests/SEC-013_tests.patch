@@ -1,0 +1,45 @@
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..044e203 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -902,6 +902,40 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn the_last_administrator_cannot_be_locked_out() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
++    let id = repo.resolve_actor_ident("admin@example.test").await.unwrap().unwrap();
++    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
++    let token = signed(&repo, "admin@example.test").await;
++    let model = send(&app, "GET", &format!("/api/v2/user/{id}"), Some(&token), "", "application/json").await.1;
++    let profile = model["permissionProfiles"][0]["identPermissionProfile"].as_i64().unwrap();
++    let user = |activation: i64, profiles: Value| json!({"name":"Admin","email":"admin@example.test","username":"admin@example.test",
++        "permissionProfiles":profiles,"lifecycleEntity":{"identEntity":id,"activationType":{"identActivationType":activation}}}).to_string();
++    let own = json!([{"identPermissionProfile":profile}]);
++    let form = "application/x-www-form-urlencoded";
++    let deactivate = format!("identPermissionProfile={profile}");
++    for (method, path, body, media) in [
++        ("PUT", "/api/v2/user", user(5, own.clone()), "application/json"),
++        ("PUT", "/api/v2/user", user(1, json!([])), "application/json"),
++        ("POST", "/api/v2/user/deactivate-permission-profile", deactivate.clone(), form),
++    ] {
++        assert_eq!(send(&app, method, path, Some(&token), &body, media).await.0, StatusCode::CONFLICT, "{body}");
++        repo.require_function("admin@example.test", "UserAccount", 4).await.unwrap();
++    }
++    // Ordinary edits still work, and a second administrator lifts the restriction.
++    assert_eq!(send(&app, "PUT", "/api/v2/user", Some(&token), &user(1, own.clone()), "application/json").await.0, StatusCode::OK);
++    repo.bootstrap_user("second@example.test", "initial-password").await.unwrap();
++    let token = signed(&repo, "second@example.test").await;
++    assert_eq!(send(&app, "PUT", "/api/v2/user", Some(&token), &user(5, own), "application/json").await.0, StatusCode::OK);
++    drop(app);
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn individual_permission_profiles_are_owned_cloned_and_rolled_back_atomically() {

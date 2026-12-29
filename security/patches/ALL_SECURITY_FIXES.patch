@@ -1,0 +1,2297 @@
+diff --git a/.env.opensource.example b/.env.opensource.example
+index 61e36e0..6b30652 100644
+--- a/.env.opensource.example
++++ b/.env.opensource.example
+@@ -2,6 +2,8 @@
+ POSTGRES_DB=akunkeuangan
+ POSTGRES_USER=akunkeuangan
+ POSTGRES_PASSWORD=
++# The API has no TLS. Use 0.0.0.0 only behind a TLS proxy or on a trusted network.
++HOST_BIND=127.0.0.1
+ HOST_PORT=9091
+ APP_UTC_OFFSET_MINUTES=420
+ RUST_LOG=info
+diff --git a/.env.postgres.example b/.env.postgres.example
+index 4aa8ca9..cd5961c 100644
+--- a/.env.postgres.example
++++ b/.env.postgres.example
+@@ -2,7 +2,11 @@
+ REPO_BACKEND=postgres
+ DATABASE_URL=postgres://akunkeuangan@localhost:5432/akunkeuangan
+ # A separate password can contain URL-reserved characters without encoding.
+-DATABASE_PASSWORD='change_me'
++# Set your own value; Compose refuses to start while POSTGRES_PASSWORD is empty.
++DATABASE_PASSWORD=
++# For a server outside this machine or private network, add ?sslmode=require (or
++# verify-full) to DATABASE_URL and set this to refuse plaintext connections.
++# DATABASE_REQUIRE_TLS=true
+ POSTGRES_AUTO_MIGRATE=true
+ # Optional initial user: only created when this email does not exist.
+ # Set your own password; remove this value after the first successful login.
+@@ -20,8 +24,10 @@ APP_LOG_FILE=.runtime/logs/rust-postgres.log
+ POSTGRES_DB=akunkeuangan
+ POSTGRES_USER=akunkeuangan
+ # Keep in sync with DATABASE_PASSWORD when running the Rust binary on Windows.
+-POSTGRES_PASSWORD='change_me'
++POSTGRES_PASSWORD=
+ POSTGRES_HOST_PORT=5432
++# The API has no TLS. Use 0.0.0.0 only behind a TLS proxy or on a trusted network.
++HOST_BIND=127.0.0.1
+ HOST_PORT=9091
+ # Uncomment to pull the PostgreSQL variant built by GitLab:
+ # AKUN_POSTGRES_IMAGE=registry.gitlab.com/group/project:postgres-latest
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index b6a0385..d74dd76 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -62,7 +62,7 @@ jobs:
+       - name: PostgreSQL integration tests
+         run: cargo test --locked --no-default-features --features postgres --test postgres_repository -- --ignored
+       - name: Build runtime image
+-        run: docker build --build-arg VERSION=1.0.0 -t akunkeuangan-rs:ci .
++        run: docker build --build-arg VERSION=1.0.1 -t akunkeuangan-rs:ci .
+       - name: Check final image OS advisories
+         run: sh scripts/scan-runtime.sh akunkeuangan-rs:ci
+       - name: Smoke test final image
+diff --git a/.gitlab-ci.yml b/.gitlab-ci.yml
+index 6661ba7..b13079a 100644
+--- a/.gitlab-ci.yml
++++ b/.gitlab-ci.yml
+@@ -36,6 +36,15 @@ postgres-tests:
+     APP_UTC_OFFSET_MINUTES: "420"
+   script:
+     - sh scripts/publish-postgres-image.sh --check
++    # Same RustSec gate as .github/workflows/ci.yml; keep version and checksum in sync.
++    - |
++      set -eu
++      tool="cargo-deny-0.22.3-x86_64-unknown-linux-musl"
++      curl --fail --silent --show-error --location --retry 3 \
++        "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$tool.tar.gz" -o /tmp/cargo-deny.tar.gz
++      echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  /tmp/cargo-deny.tar.gz" | sha256sum -c -
++      tar -xzf /tmp/cargo-deny.tar.gz -C /tmp "$tool/cargo-deny"
++      PATH="/tmp/$tool:$PATH" cargo deny --locked --target x86_64-unknown-linux-musl check advisories
+     - cargo test --locked --no-default-features --features postgres
+     - cargo test --locked --no-default-features --features postgres --test postgres_repository -- --ignored
+ 
+@@ -66,6 +75,8 @@ postgres-image:
+     - VERSION=$(sh scripts/publish-postgres-image.sh --check)
+     - VERSION=$(sh scripts/publish-postgres-image.sh --check)
+     - docker build --pull --platform linux/amd64 --build-arg VERSION="$VERSION" --build-arg VCS_REF="$CI_COMMIT_SHA" --build-arg SOURCE="$CI_PROJECT_URL" --tag "$AKUNKEUANGAN_IMAGE:$CI_COMMIT_SHA" .
++    - apk add --no-cache curl python3
++    - sh scripts/scan-runtime.sh "$AKUNKEUANGAN_IMAGE:$CI_COMMIT_SHA"
+     - sh scripts/test-postgres-image.sh "$AKUNKEUANGAN_IMAGE:$CI_COMMIT_SHA"
+     - sh scripts/publish-postgres-image.sh
+   after_script:
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 0581d0b..27f211d 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,18 @@
+ # Changelog
+ 
++## 1.0.1 - Unreleased
++
++Security release. Replace every 1.0.0 deployment.
++
++- Enforce record ownership and `UserAccount` permissions on user, account,
++  category, transaction and upload endpoints.
++- Upgrade legacy password hashes to Argon2id and rotate sessions after
++  credential changes.
++- Limit login attempts and gate builds on RustSec and Trivy checks.
++- Behavior changes: new passwords need 12 characters; text fields accept 4,000
++  characters and decimals 38 digits on each side; removing the last
++  administrator returns 409; Compose publishes the API on 127.0.0.1 only.
++
+ ## 1.0.0 - 2026-11-06
+ 
+ First prepared open-source release; public publication is a separate step.
+diff --git a/Cargo.lock b/Cargo.lock
+index de25c57..3b3e640 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -19,25 +19,21 @@ dependencies = [
+ 
+ [[package]]
+ name = "akunkeuangan_service"
+-version = "1.0.0"
++version = "1.0.1"
+ dependencies = [
+  "anyhow",
+  "argon2",
+  "axum",
+- "base64",
+  "flate2",
+  "hex",
+- "hmac",
+  "http-body-util",
+  "jiff",
+  "jsonwebtoken",
+- "once_cell",
+  "oracle",
+  "percent-encoding",
+  "rand 0.8.8",
+  "regex",
+  "rust_decimal",
+- "rust_decimal_macros",
+  "serde",
+  "serde_json",
+  "sha1",
+@@ -1686,16 +1682,6 @@ dependencies = [
+  "zmij",
+ ]
+ 
+-[[package]]
+-name = "rust_decimal_macros"
+-version = "1.40.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "74a5a6f027e892c7a035c6fddb50435a1fbf5a734ffc0c2a9fed4d0221440519"
+-dependencies = [
+- "quote",
+- "syn 2.0.119",
+-]
+-
+ [[package]]
+ name = "rustls"
+ version = "0.23.46"
+diff --git a/Cargo.toml b/Cargo.toml
+index af205eb..46c2f80 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "akunkeuangan_service"
+-version = "1.0.0"
++version = "1.0.1"
+ edition = "2021"
+ license = "MIT"
+ description = "Rust financial API with PostgreSQL and legacy HTTP contract compatibility"
+@@ -32,14 +32,12 @@ serde_json = { version = "1", features = ["preserve_order"] } # preserve_order:
+ 
+ # Desimal presisi untuk uang (BigDecimal Java) — JANGAN f64
+ rust_decimal = { version = "1", features = ["serde-with-arbitrary-precision"] }
+-rust_decimal_macros = "1"
+ 
+ # Waktu — format tanggal eksplisit sesuai @JsonFormat di entity Java
+ jiff = { version = "0.2", features = ["serde"] }
+ 
+ # JWT HS512 — meniru io.jsonwebtoken (jjwt 0.9.0)
+ jsonwebtoken = "9"
+-hmac = "0.12"
+ sha2 = "0.10"      # SHA-256 (PasswordHelper) & SHA-1 via sha1
+ sha1 = "0.10"      # SHA-1 (PasswordHashUtil, login lama)
+ hex = "0.4"
+@@ -58,8 +56,6 @@ tower = "0.5"
+ tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
+ tracing = "0.1"
+ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+-once_cell = "1"
+-base64 = "0.22"
+ uuid = { version = "1", features = ["v4"] }
+ regex = "1"
+ thiserror = "2"
+diff --git a/Dockerfile b/Dockerfile
+index 7fac5aa..c05fc85 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -16,7 +16,7 @@ COPY golden ./golden
+ RUN cargo build --locked --release --no-default-features --features postgres
+ 
+ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+-ARG VERSION=1.0.0
++ARG VERSION=1.0.1
+ ARG VCS_REF=unknown
+ ARG SOURCE=https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
+ LABEL org.opencontainers.image.title="akunkeuangan-service-rust" \
+diff --git a/Dockerfile.postgres b/Dockerfile.postgres
+index 2b191e4..f22b85b 100644
+--- a/Dockerfile.postgres
++++ b/Dockerfile.postgres
+@@ -18,7 +18,7 @@ COPY golden ./golden
+ RUN cargo build --locked --release --no-default-features --features postgres
+ 
+ FROM debian:bookworm-slim AS runtime
+-ARG VERSION=1.0.0
++ARG VERSION=1.0.1
+ ARG VCS_REF=unknown
+ ARG SOURCE=https://github.com/rafaelvitoadrian/akunkeuangan-service-rust
+ LABEL org.opencontainers.image.title="akunkeuangan-service-rust" \
+diff --git a/README.md b/README.md
+index 5b0a3a3..b419ea5 100644
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,6 @@
+ # akunkeuangan-service-rust
+ 
+-Version **1.0.0**, licensed under [MIT](LICENSE).
++Version **1.0.1**, licensed under [MIT](LICENSE).
+ 
+ Public source: https://github.com/rafaelvitoadrian/akunkeuangan-service-rust.
+ Validation: [release checks](docs/RELEASE-VALIDATION.md).
+@@ -32,20 +32,20 @@ Copy-Item .env.opensource.example .env.opensource
+ docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml up -d
+ ```
+ 
+-For pinned version **1.0.0**, use the same project name and database volume:
++Do not deploy version **1.0.0** or `compose.1.0.0.yaml`. It predates the
++ownership and permission checks added in 1.0.1. Replace running 1.0.0
++instances, then review accounts, roles and password changes made on them.
+ 
+-```powershell
+-docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.1.0.0.yaml up -d
+-```
+-
+-Choose one file at a time. Do not run both stacks on port 9091. The database
++The database
+ is local to the Compose network and is not exposed on the host. Data lives
+ in a named volume; do not use `down -v` unless you intend to delete it.
+-`latest` follows default-branch/release publication. `1.0.0` is a pinned tag
+-whose immutability must be enforced in registry policy. Back up PostgreSQL
++`latest` follows default-branch/release publication. Version tags are pinned;
++their immutability must be enforced in registry policy. Back up PostgreSQL
+ before upgrades; downgrading an image does not undo schema migrations.
+ 
+ API: http://localhost:9091; readiness: http://localhost:9091/health/ready.
++Compose listens on 127.0.0.1 only, because the API itself has no TLS. To serve
++other hosts, use a TLS reverse proxy on this machine or set `HOST_BIND`.
+ 
+ ```powershell
+ docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml logs -f akunkeuangan-rs
+diff --git a/SECURITY.md b/SECURITY.md
+index 85d7ad6..a630ad7 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -1,6 +1,7 @@
+ # Security reporting
+ 
+-Version 1.0.x is the current release line. No support SLA is offered.
++Version 1.0.1 or later is supported. Version 1.0.0 lacks ownership and
++permission checks and must not be deployed. No support SLA is offered.
+ Report vulnerabilities privately using the hosting platform's confidential
+ issue/security advisory feature. If it is unavailable, ask the maintainer
+ for a private reporting channel without posting exploit details or secrets.
+@@ -10,13 +11,17 @@ access tokens or database dumps in public issues or merge requests.
+ 
+ The PostgreSQL service keeps the legacy user response keys `password`,
+ `pwdHash` and `salt` with null values. New passwords use Argon2id for both login routes.
++New passwords need at least 12 characters; shorter ones return 400. Existing
++shorter passwords still work for login until they are changed.
+ On the first verified legacy login, PostgreSQL upgrades the master and
+ its current effective revision to Argon2id in a single transaction.
+ A stale concurrent login must retry. Dormant accounts require login
+ or an administrator-assisted password reset to complete migration.
+ Historical revisions may retain earlier hashes. Do not roll back to
+ a binary without Argon2id support after setting new passwords. Use HTTPS and send login fields via a
+-form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
++form body to keep credentials out of URL logs. Login requests share a fixed 60-second window per process with 10 attempts per email and 300 overall. Without a client address, one anonymous client can use up the overall limit.
++If a trusted proxy always overwrites a client address header, set `LOGIN_CLIENT_IP_HEADER` to its name (for example `x-real-ip`)
++to add a limit of 30 attempts per client. The value must be an address without a port; anything else keeps only the overall limit. Supplement this at the gateway and allow only trusted frontend origins. JWT keys rotate at
+ startup, so run one replica and sign in again after each deployment.
+ Password, activation and identity changes rotate the PostgreSQL session
+ generation at commit. All prior tokens fail on the next protected request.
+@@ -40,14 +45,17 @@ always verifies with its in-memory key.
+   roles return 409. Deactivating a profile preserves its role links.
+ - UserAccount level 4 is required for user administration, role/profile
+   writes, global audit and integration reads, GET `/admin` and file upload.
+-  Users can change their own password. Upload also requires a configured
++  Users can change their own password. A `currentPassword` field is verified
++  when sent; set `REQUIRE_CURRENT_PASSWORD=true` to make it mandatory once
++  the frontend sends it (any value except `false` or empty enables it). Upload also requires a configured
+   role header. Files in the default container directory are ephemeral.
+ - GET `/admin` checks administrator access using the existing JSON keys.
+   Unsupported mutations return 405. The integration endpoint reports a
+   count only. External JMS delivery is outside this implementation.
+ 
+-Use PostgreSQL in production. Memory fixtures and Oracle are outside the
+-scope of these PostgreSQL checks. Keep database backups and test restores.
++Use PostgreSQL in production. The memory and Oracle backends do not enforce
++`UserAccount` permissions: any signed-in user can call administrator endpoints.
++They are outside the scope of these PostgreSQL checks. Keep database backups and test restores.
+ 
+ ## OWASP Top 10 (2025) control review
+ 
+diff --git a/compose.1.0.0.yaml b/compose.1.0.0.yaml
+index 213fbb5..6738abe 100644
+--- a/compose.1.0.0.yaml
++++ b/compose.1.0.0.yaml
+@@ -1,3 +1,4 @@
++# DO NOT DEPLOY: image 1.0.0 predates the ownership and permission checks in 1.0.1.
+ # Public deployment: uses only your local .env.opensource values.
+ services:
+   postgres:
+@@ -35,7 +36,7 @@ services:
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     init: true
+     read_only: true
+     tmpfs:
+diff --git a/compose.gitlab-postgres.yaml b/compose.gitlab-postgres.yaml
+index 6e8fd6c..719aabb 100644
+--- a/compose.gitlab-postgres.yaml
++++ b/compose.gitlab-postgres.yaml
+@@ -10,7 +10,7 @@ services:
+       SERVER_PORT: "9091"
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     restart: unless-stopped
+     init: true
+     read_only: true
+diff --git a/compose.latest.yaml b/compose.latest.yaml
+index 3a5a4be..3cf2213 100644
+--- a/compose.latest.yaml
++++ b/compose.latest.yaml
+@@ -32,10 +32,12 @@ services:
+       SERVER_PORT: "9091"
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
++      REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
++      LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     init: true
+     read_only: true
+     tmpfs:
+diff --git a/compose.postgres.external.yaml b/compose.postgres.external.yaml
+index d4e4dbd..7f2ffcc 100644
+--- a/compose.postgres.external.yaml
++++ b/compose.postgres.external.yaml
+@@ -5,7 +5,7 @@ services:
+     image: ${AKUN_POSTGRES_IMAGE:-akunkeuangan-rs:postgres-local}
+     build:
+       context: .
+-      dockerfile: Dockerfile.postgres
++      dockerfile: Dockerfile
+     env_file:
+       - .env.postgres
+     environment:
+@@ -13,7 +13,7 @@ services:
+       SERVER_PORT: "9091"
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     restart: unless-stopped
+     init: true
+     read_only: true
+diff --git a/compose.postgres.yaml b/compose.postgres.yaml
+index b8235f6..19cc7e5 100644
+--- a/compose.postgres.yaml
++++ b/compose.postgres.yaml
+@@ -20,7 +20,7 @@ services:
+     image: ${AKUN_POSTGRES_IMAGE:-akunkeuangan-rs:postgres-local}
+     build:
+       context: .
+-      dockerfile: Dockerfile.postgres
++      dockerfile: Dockerfile
+     depends_on:
+       postgres:
+         condition: service_healthy
+@@ -35,10 +35,12 @@ services:
+       SERVER_PORT: "9091"
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
++      REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
++      LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     restart: unless-stopped
+     init: true
+     read_only: true
+diff --git a/compose.yaml b/compose.yaml
+index 3a5a4be..3cf2213 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -32,10 +32,12 @@ services:
+       SERVER_PORT: "9091"
+       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
+       RUST_LOG: ${RUST_LOG:-info}
++      REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
+       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
++      LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
+       APP_LOG_FILE: ""
+     ports:
+-      - "${HOST_PORT:-9091}:9091"
++      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
+     init: true
+     read_only: true
+     tmpfs:
+diff --git a/docs/OPEN-SOURCE-RELEASE.md b/docs/OPEN-SOURCE-RELEASE.md
+index 2de0d4d..234288a 100644
+--- a/docs/OPEN-SOURCE-RELEASE.md
++++ b/docs/OPEN-SOURCE-RELEASE.md
+@@ -19,6 +19,8 @@ source, migrations, tests, sanitized required fixtures, CI, Dockerfiles,
+ Compose files and public documentation. It excludes .env files, operational
+ docs, graph exports, logs, backup/import scripts, database dumps, target and
+ Git history. A SHA256SUMS manifest records snapshot file hashes.
++It describes the v1.0.0 snapshot only: later commits do not update it, so
++`sha256sum -c` fails on a current checkout. Regenerate it for each release.
+ 
+ ## Before public publication
+ 
+@@ -72,10 +74,10 @@ path is the existing project path; replace it if publishing a new project.
+ 
+ ```sh
+ docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml up -d
+-# Or pin 1.0.0 with the same project/volume:
+-docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.1.0.0.yaml up -d
+ ```
+ 
++Do not deploy compose.1.0.0.yaml: image 1.0.0 lacks the ownership and permission checks.
++
+ Existing local build/production files are retained separately:
+ compose.yaml, compose.postgres.yaml, compose.postgres.external.yaml and
+ compose.gitlab-postgres.yaml. The public snapshot's default compose.yaml
+diff --git a/docs/RAILWAY.md b/docs/RAILWAY.md
+index 001d92d..cd52093 100644
+--- a/docs/RAILWAY.md
++++ b/docs/RAILWAY.md
+@@ -32,8 +32,12 @@ Deployment berjalan bergantian agar run lama tidak menimpa run baru.
+ 
+ Gunakan URL private jika PostgreSQL berada di project dan environment yang sama.
+ Untuk API dan PostgreSQL di project terpisah, simpan `DATABASE_PUBLIC_URL`
+-PostgreSQL sebagai `DATABASE_URL` di Variables service API. Gunakan TLS
+-untuk koneksi lintas project.
++PostgreSQL sebagai `DATABASE_URL` di Variables service API. Koneksi lintas
++project wajib memakai TLS: tambahkan `?sslmode=require` pada URL dan isi
++`DATABASE_REQUIRE_TLS=true` agar service menolak start tanpa TLS. Tanpa
++`sslmode`, driver dapat kembali ke koneksi tanpa enkripsi. `require` tidak
++memeriksa identitas server; gunakan `verify-full` dengan `PGSSLROOTCERT`
++bila CA dan hostname sertifikat sudah Anda pastikan cocok.
+ `DATABASE_PASSWORD` tidak perlu diisi jika password sudah ada dalam URL;
+ hapus nilai lama karena variable ini akan menimpa password dari URL.
+ Aplikasi mendengarkan `0.0.0.0` dan mengutamakan `PORT` dari Railway.
+diff --git a/scripts/record-golden.sh b/scripts/record-golden.sh
+index e649b4f..72160df 100644
+--- a/scripts/record-golden.sh
++++ b/scripts/record-golden.sh
+@@ -5,7 +5,8 @@
+ #   BASE=http://localhost:9090 EMAIL=demo@example.test PASSWORD=<your-password> ./scripts/record-golden.sh
+ #   BASE=... EMAIL=demo@example.test PASSWORD=<your-password> LOGIN_PATH=/api/v1/user/login ./scripts/record-golden.sh
+ #
+-# Hanya membaca data milik user yang login (tidak menyentuh user lain).
++# Keluaran default .runtime/golden diabaikan Git, karena rekaman dapat berisi data
++# user nyata. Salin hanya fixture sintetis ke golden/ secara manual.
+ 
+ set -uo pipefail
+ 
+@@ -13,7 +14,8 @@ BASE="${BASE:-http://localhost:9090}"
+ EMAIL="${EMAIL:?Set EMAIL to your test user}"
+ PASSWORD="${PASSWORD:?Set PASSWORD explicitly}"
+ LOGIN_PATH="${LOGIN_PATH:-/api/v1/user/loginv2}"
+-OUT="$(cd "$(dirname "$0")/.." && pwd)/golden"
++OUT="${OUT:-$(cd "$(dirname "$0")/.." && pwd)/.runtime/golden}"
++umask 077
+ mkdir -p "$OUT/json" "$OUT/headers"
+ 
+ rec() {
+@@ -25,10 +27,15 @@ rec() {
+ }
+ 
+ echo "== login =="
+-TOKEN=$(curl -s -m 15 -X POST "$BASE$LOGIN_PATH?email=$EMAIL&password=$PASSWORD" \
++# Password lewat stdin: tidak muncul di URL, access log, atau daftar proses.
++TOKEN=$(printf '%s' "$PASSWORD" | curl -s -m 15 -X POST "$BASE$LOGIN_PATH" \
++    --data-urlencode "email=$EMAIL" --data-urlencode "password@-" \
+   | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])') || exit 2
+ [ -n "$TOKEN" ] || { echo "login gagal"; exit 2; }
+-A=(-H "Authorization: Bearer $TOKEN")
++AUTH=$(mktemp)
++trap 'rm -f "$AUTH"' EXIT
++printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH"
++A=(-H "@$AUTH")
+ echo "  token OK (${#TOKEN} char)"
+ 
+ echo "== id data milik $EMAIL =="
+diff --git a/src/api/auth_middleware.rs b/src/api/auth_middleware.rs
+index 5ea4f54..73a6368 100644
+--- a/src/api/auth_middleware.rs
++++ b/src/api/auth_middleware.rs
+@@ -45,15 +45,27 @@ pub async fn authenticate(
+             match state.repo.session_version(&email).await {
+                 Ok(Some(current)) if current == version => (),
+                 Ok(_) => return crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
+-                Err(_) => return crate::api::errors::empty_body(StatusCode::SERVICE_UNAVAILABLE),
++                Err(error) => {
++                    crate::api::errors::log_failure(&error);
++                    return crate::api::errors::empty_body(StatusCode::SERVICE_UNAVAILABLE);
++                }
+             }
+-            req.extensions_mut().insert(AuthUser(email));
+-            next.run(req).await
++            // Resolve the actor for changes (before they run) and for denied requests.
++            let reads = req.method().is_safe();
++            if !reads { record_actor(&state, &email).await; }
++            req.extensions_mut().insert(AuthUser(email.clone()));
++            let response = next.run(req).await;
++            if reads && response.status() == StatusCode::NOT_ACCEPTABLE { record_actor(&state, &email).await; }
++            response
+         }
+         None => crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
+     }
+ }
+ 
++async fn record_actor(state: &AppState, email: &str) {
++    super::request_log::record_id("actor_id", state.repo.resolve_actor_ident(email).await.ok().flatten());
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::is_permit_all;
+diff --git a/src/api/errors.rs b/src/api/errors.rs
+index 2e746cf..cd7f612 100644
+--- a/src/api/errors.rs
++++ b/src/api/errors.rs
+@@ -18,6 +18,31 @@ use axum::http::StatusCode;
+ use axum::response::{IntoResponse, Response};
+ use serde_json::json;
+ 
++/// Log what an operator needs to diagnose a 500. Database messages and details can
++/// contain row values, so only the error code and schema names are recorded.
++pub fn log_failure(error: &anyhow::Error) {
++    #[cfg(feature = "postgres")]
++    if let Some(error) = error.downcast_ref::<sqlx::Error>() {
++        if let sqlx::Error::Database(db) = error {
++            tracing::error!(sqlstate = db.code().as_deref().unwrap_or("unknown"),
++                table = db.table().unwrap_or(""), constraint = db.constraint().unwrap_or(""),
++                "request operation failed: database error");
++            return;
++        }
++        let kind = match error {
++            sqlx::Error::PoolTimedOut => "pool timeout",
++            sqlx::Error::Io(_) => "connection",
++            sqlx::Error::Tls(_) => "tls",
++            sqlx::Error::RowNotFound => "row not found",
++            _ => "other",
++        };
++        tracing::error!(kind, "request operation failed: database client error");
++        return;
++    }
++    let _ = error;
++    tracing::error!("request operation failed");
++}
++
+ /// Whitelabel /error JSON ala Spring Boot:
+ /// {"timestamp":"yyyy-MM-dd'T'HH:mm:ss.SSSXXX","status":N,"error":"...","path":"..."}
+ /// (field "message" tidak muncul kecuali server.error.include-message=always)
+diff --git a/src/api/login_limit.rs b/src/api/login_limit.rs
+index 93716fa..2d4aaf9 100644
+--- a/src/api/login_limit.rs
++++ b/src/api/login_limit.rs
+@@ -1,34 +1,94 @@
+ //! Shared budget across both login versions, bounded to 300 distinct keys.
+-use std::{collections::HashMap, sync::{LazyLock,Mutex}, time::{Duration, Instant}};
++//! LOGIN_CLIENT_IP_HEADER adds a per-client budget, so one anonymous client
++//! cannot use up the global budget and lock every user out.
++use axum::http::HeaderMap;
++use std::{collections::HashMap, net::IpAddr, sync::{LazyLock,Mutex}, time::{Duration, Instant}};
+ use sha2::{Digest, Sha256};
+ 
+ #[derive(Default)]
+ struct Window {
+     buckets: HashMap<[u8;32], u8>,
++    clients: HashMap<IpAddr, u8>,
+     start: Option<Instant>,
+     total: usize,
+ }
+ impl Window {
+-    fn allow(&mut self, email: &str, now: Instant) -> bool {
++    fn allow(&mut self, email: &str, now: Instant) -> bool { self.allow_from(None, email, now) }
++    fn allow_from(&mut self, client: Option<IpAddr>, email: &str, now: Instant) -> bool {
+         if self.start.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)) {
+             self.buckets.clear();
++            self.clients.clear();
+             self.total = 0;
+             self.start = Some(now);
+         }
+         if self.total >= 300 { return false; }
++        if client.is_some_and(|ip| self.clients.get(&ip).is_some_and(|n| *n >= 30)) { return false; }
+         let key: [u8;32] = Sha256::digest(email.trim().to_lowercase().as_bytes()).into();
+         let count = self.buckets.entry(key).or_default();
+         if *count >= 10 { return false; }
+         *count += 1;
++        if let Some(ip) = client { *self.clients.entry(ip).or_default() += 1; }
+         self.total += 1;
+         true
+     }
+ }
++static WINDOW: LazyLock<Mutex<Window>> = LazyLock::new(Default::default);
++
+ pub fn allow(email: &str) -> bool {
+-    static WINDOW: LazyLock<Mutex<Window>> = LazyLock::new(Default::default);
+     WINDOW.lock().is_ok_and(|mut window| window.allow(email, Instant::now()))
+ }
+ 
++/// Set the header only when a trusted proxy always overwrites it; a client could
++/// otherwise choose its own address. Unset keeps the global and email limits only.
++pub fn allow_from(headers: &HeaderMap, email: &str) -> bool {
++    static HEADER: LazyLock<Option<String>> = LazyLock::new(|| {
++        std::env::var("LOGIN_CLIENT_IP_HEADER").ok().filter(|v| !v.trim().is_empty())
++    });
++    let Some(client) = HEADER.as_deref().and_then(|name| client_ip(headers, name)) else {
++        return allow(email);
++    };
++    WINDOW.lock().is_ok_and(|mut window| window.allow_from(Some(client), email, Instant::now()))
++}
++
++/// The nearest proxy appends the last address, so earlier ones are not trusted.
++fn client_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
++    let value = headers.get_all(name.trim()).iter().next_back()?.to_str().ok()?;
++    let ip: IpAddr = value.rsplit(',').next()?.trim().parse().ok()?;
++    Some(match ip {
++        // One IPv6 customer usually controls a whole /64.
++        IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => {
++            IpAddr::V6((u128::from(ip) >> 64 << 64).into())
++        }
++        ip => ip.to_canonical(),
++    })
++}
++
++#[test]
++fn one_client_cannot_use_up_the_global_window() {
++    let mut window = Window::default();
++    let now = Instant::now();
++    let attacker = Some("192.0.2.1".parse().unwrap());
++    let accepted = (0..1_000).filter(|i| window.allow_from(attacker, &i.to_string(), now)).count();
++    assert_eq!(accepted, 30);
++    assert!(window.allow_from(Some("192.0.2.2".parse().unwrap()), "user", now));
++    assert!(window.allow_from(attacker, "user", now + Duration::from_secs(60)));
++}
++
++#[test]
++fn client_address_comes_from_the_nearest_proxy() {
++    let ip = |values: &[&str]| {
++        let mut headers = HeaderMap::new();
++        for value in values { headers.append("x-forwarded-for", value.parse().unwrap()); }
++        client_ip(&headers, "X-Forwarded-For").map(|ip| ip.to_string())
++    };
++    assert_eq!(ip(&["198.51.100.9, 192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["198.51.100.9", "192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["2001:db8:1:2:3:4:5:6"]).as_deref(), Some("2001:db8:1:2::"));
++    assert_eq!(ip(&["::ffff:192.0.2.1"]).as_deref(), Some("192.0.2.1"));
++    assert_eq!(ip(&["unknown"]), None);
++    assert_eq!(ip(&[]), None);
++}
++
+ #[test]
+ fn bounded_login_window() {
+     let mut window = Window::default();
+diff --git a/src/api/request_log.rs b/src/api/request_log.rs
+index 9c56a5c..53736dd 100644
+--- a/src/api/request_log.rs
++++ b/src/api/request_log.rs
+@@ -2,10 +2,16 @@
+ use axum::{extract::Request, middleware::Next, response::Response};
+ use tracing::Instrument;
+ 
++/// Database IDs only: they tie an event to a person without storing an email in logs.
++pub fn record_id(field: &'static str, id: Option<i64>) {
++    if let Some(id) = id { tracing::Span::current().record(field, id); }
++}
++
+ pub async fn log_request(req: Request, next: Next) -> Response {
+     let request_id = uuid::Uuid::new_v4().to_string();
+     let span = tracing::info_span!("http", request_id = %request_id,
+-        method = %req.method(), path = req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()).unwrap_or("unmatched"));
++        method = %req.method(), path = req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()).unwrap_or("unmatched"),
++        actor_id = tracing::field::Empty, target_id = tracing::field::Empty);
+     async move {
+         let started = std::time::Instant::now();
+         tracing::info!( "request started");
+diff --git a/src/api/routes.rs b/src/api/routes.rs
+index 5f15b73..0bf6b4a 100644
+--- a/src/api/routes.rs
++++ b/src/api/routes.rs
+@@ -39,7 +39,8 @@ pub async fn login(
+             password_present = params.contains_key("password"),
+             "login rejected: missing email/password parameters; use query parameters or application/x-www-form-urlencoded (JSON body is not a login parameter source)");
+     }
+-    let Some(email) = params.get("email") else {
++    // PostgreSQL text cannot hold NUL; reject it here instead of failing the query.
++    let Some(email) = params.get("email").filter(|v| !v.contains('\0')) else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/login");
+     };
+     let Some(password) = params.get("password") else {
+@@ -47,7 +48,8 @@ pub async fn login(
+     };
+ 
+     // Both login versions use the same Argon2id store after migration.
+-    if !super::login_limit::allow(email) {
++    if !super::login_limit::allow_from(&headers, email) {
++        tracing::warn!("login rejected: rate limited");
+         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
+     }
+     let authenticated = match state
+@@ -55,12 +57,14 @@ pub async fn login(
+         .login_session(email, password, false)
+         .await {
+             Ok(value)=>value,
+-            Err(_) => {
+-                tracing::error!("request operation failed");
++            Err(error) => {
++                errors::log_failure(&error);
+                 return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/login");
+             },
+         };
+ 
++    // Same lookup for every outcome; an unknown email leaves the field empty.
++    super::request_log::record_id("target_id", actor_ident(&state, email).await);
+     let Some(version) = authenticated else {
+         tracing::warn!("login rejected: invalid credentials");
+         return errors::login_invalid_credentials();
+@@ -106,23 +110,27 @@ pub async fn loginv2(
+             password_present = params.contains_key("password"),
+             "login rejected: missing email/password parameters; use query parameters or application/x-www-form-urlencoded (JSON body is not a login parameter source)");
+     }
+-    let Some(email) = params.get("email") else {
++    // PostgreSQL text cannot hold NUL; reject it here instead of failing the query.
++    let Some(email) = params.get("email").filter(|v| !v.contains('\0')) else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/loginv2");
+     };
+     let Some(password) = params.get("password") else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/loginv2");
+     };
+ 
+-    if !super::login_limit::allow(email) {
++    if !super::login_limit::allow_from(&headers, email) {
++        tracing::warn!("login rejected: rate limited");
+         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
+     }
+     let authenticated = match state.repo.login_session(email, password, true).await {
+         Ok(value)=>value,
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             return errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR,"/api/v1/user/loginv2");
+         },
+     };
++    // Same lookup for every outcome; an unknown email leaves the field empty.
++    super::request_log::record_id("target_id", actor_ident(&state, email).await);
+     let Some(version) = authenticated else {
+         tracing::warn!("login rejected: invalid credentials");
+         // Berbeda dari /login: 400 + {"response": ...}
+@@ -160,8 +168,8 @@ pub async fn user_get_all(State(state): State<S>,Extension(actor):Extension<Auth
+     }
+     match state.repo.fetch_all_user_models().await {
+         Ok(models) => Json(json!(models)).into_response(),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v2/user")
+         },
+     }
+@@ -182,8 +190,8 @@ pub async fn user_get_by_id(State(state): State<S>, Extension(actor): Extension<
+         Ok(Some(user)) if user["revisionState"]["deleted"] == true || !user["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
+         Ok(Some(user)) => user_response(&state,user,original.0.path()).await,
+         Ok(None) => errors::empty_body(StatusCode::OK),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("/api/v2/user/{}", id))
+         },
+     }
+@@ -198,9 +206,15 @@ pub async fn user_create(State(state): State<S>, Extension(actor): Extension<Aut
+     if let Err(error)=state.repo.require_function(&actor.0,"UserAccount",4).await {
+         return super::security::failure(error,"/api/v2/user");
+     }
++    if user.password.as_deref().is_none_or(crate::auth::password_too_short) {
++        return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user");
++    }
+     user.actor_ident=actor_ident(&state,&actor.0).await;
+     match state.repo.create_user_model(user).await {
+-        Ok(created) => Json(created).into_response(),
++        Ok(created) => {
++            super::request_log::record_id("target_id", created["ident"].as_i64());
++            Json(created).into_response()
++        }
+         Err(e) => super::security::failure(e, "/api/v2/user"),
+     }
+ }
+@@ -212,18 +226,25 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
+         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user/change-password"),
+     };
+     let path = "/api/v2/user/change-password";
++    super::request_log::record_id("target_id", req.ident_user);
+     let (Some(id), Some(password)) = (req.ident_user, req.new_password) else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+     };
+     if id <= 0 || password.trim().is_empty() {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+     }
+-    if actor_ident(&state, &actor.0).await != Some(id) {
++    let actor_id = actor_ident(&state, &actor.0).await;
++    if actor_id != Some(id) {
+         if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+             return super::security::failure(e, path);
+         }
++    } else if let Some(response) = reject_current_password(&state, &actor.0, req.current_password.as_deref(), path).await {
++        return response;
++    }
++    if crate::auth::password_too_short(&password) {
++        return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+     }
+-    match state.repo.change_password(id, &password)
++    match state.repo.change_password_as(id, &password, actor_id)
+         .await
+     {
+         Ok(mut updated) => {
+@@ -236,6 +257,25 @@ pub async fn user_change_password(State(state): State<S>, Extension(actor): Exte
+     }
+ }
+ 
++/// A session alone must not be enough to take over the account. The password is
++/// checked whenever it is sent; REQUIRE_CURRENT_PASSWORD=true makes it mandatory.
++async fn reject_current_password(state: &S, email: &str, current: Option<&str>, path: &str) -> Option<Response> {
++    let Some(current) = current else {
++        if crate::config::require_current_password() {
++            return Some(errors::whitelabel_error(StatusCode::BAD_REQUEST, path));
++        }
++        return None;
++    };
++    if !super::login_limit::allow(email) {
++        return Some(errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, path));
++    }
++    match state.repo.login_session(email, current, true).await {
++        Ok(Some(_)) => None,
++        Ok(None) => Some(errors::whitelabel_error(StatusCode::BAD_REQUEST, path)),
++        Err(e) => Some(super::security::failure(e, path)),
++    }
++}
++
+ /// PUT /api/v2/user → 200 UserPO
+ pub async fn user_update(State(state): State<S>, Extension(actor): Extension<AuthUser>, body: String) -> Response {
+     let mut user: UsersRequest = match crate::util::jackson_serde::parse_request(&body) {
+@@ -246,8 +286,15 @@ pub async fn user_update(State(state): State<S>, Extension(actor): Extension<Aut
+     if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+         return super::security::failure(e, "/api/v2/user");
+     }
++    // An absent or empty password keeps the stored one.
++    if user.password.as_deref().is_some_and(|p| !p.is_empty() && crate::auth::password_too_short(p)) {
++        return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v2/user");
++    }
+     match state.repo.update_user_model(user).await {
+-        Ok(updated) => Json(updated).into_response(),
++        Ok(updated) => {
++            super::request_log::record_id("target_id", updated["ident"].as_i64());
++            Json(updated).into_response()
++        }
+         Err(e) => super::security::failure(e, "/api/v2/user"),
+     }
+ }
+@@ -264,6 +311,7 @@ pub async fn user_delete(State(state): State<S>, Extension(actor): Extension<Aut
+     let Ok(Path(id)) = id else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, original.0.path());
+     };
++    super::request_log::record_id("target_id", Some(id));
+     match state.repo.remove_user(&actor.0, id).await {
+         Ok(true) => (StatusCode::OK, Json(true)).into_response(),
+         Ok(false) => errors::empty_body(StatusCode::NOT_FOUND),
+@@ -299,8 +347,8 @@ pub async fn akun_get_by_id(State(state): State<S>, Extension(actor): Extension<
+         Ok(Some(akun)) if akun["idUser"] != owner || !akun["identMaster"].is_null() => errors::empty_body(StatusCode::OK),
+         Ok(Some(akun)) => (StatusCode::OK, Json(akun)).into_response(),
+         Ok(None) => errors::empty_body(StatusCode::OK),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("/api/v1/akunkeuangan/{}", id))
+         },
+     }
+@@ -370,8 +418,8 @@ pub async fn category_lists(
+     let email = user.0;
+     match state.repo.fetch_categories(id_akun, &email).await {
+         Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "data": list, "IdAkun": id_akun }))).into_response(),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/lists")
+         },
+     }
+@@ -393,8 +441,8 @@ pub async fn category_detail(
+     match state.repo.fetch_category_detail(id_akun, id_c, &email).await {
+         Ok(Some(cat)) => (StatusCode::OK, Json(cat)).into_response(),
+         Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/category/detail"),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/detail")
+         },
+     }
+@@ -437,8 +485,8 @@ pub async fn tk_lists(
+     let email = user.0;
+     match state.repo.fetch_transaksi_list_json(id_akun, &email).await {
+         Ok(bytes) => (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/lists")
+         },
+     }
+@@ -460,8 +508,8 @@ pub async fn tk_detail(
+     match state.repo.fetch_transaksi_detail(id_akun, id_tk, &email).await {
+         Ok(Some(data)) => (StatusCode::OK, Json(serde_json::json!({ "data": data, "IdAkun": id_akun }))).into_response(),
+         Ok(None) => errors::whitelabel_error(StatusCode::NOT_FOUND, "/api/v1/transaksikeuangan/detail"),
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/transaksikeuangan/detail")
+         },
+     }
+@@ -512,8 +560,8 @@ pub async fn integration_check(State(state): State<S>, Extension(actor): Extensi
+             )
+                 .into_response()
+         }
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/integration")
+         },
+     }
+@@ -532,7 +580,7 @@ pub async fn event_entries(
+     Query(params): Query<HashMap<String, String>>,
+     State(state): State<S>,
+ ) -> Response {
+-    let Some(event_id) = params.get("eventId") else {
++    let Some(event_id) = params.get("eventId").filter(|v| !v.contains('\0')) else {
+         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/event/evententries");
+     };
+     if let Err(e) = state.repo.require_function(&actor.0, "UserAccount", 4).await {
+@@ -549,8 +597,8 @@ pub async fn event_entries(
+             )
+                 .into_response()
+         }
+-        Err(_) => {
+-            tracing::error!("request operation failed");
++        Err(error) => {
++            errors::log_failure(&error);
+             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/event/evententries")
+         },
+     }
+diff --git a/src/api/security.rs b/src/api/security.rs
+index ba920c8..5631897 100644
+--- a/src/api/security.rs
++++ b/src/api/security.rs
+@@ -38,8 +38,12 @@ pub fn failure(error: anyhow::Error, path: &str) -> Response {
+         if db.is_unique_violation() || db.is_foreign_key_violation() {
+             return errors::whitelabel_error(StatusCode::CONFLICT, path);
+         }
++        // Class 22 is a data exception: the client sent a value the column cannot hold.
++        if db.code().is_some_and(|code| code.starts_with("22")) {
++            return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
++        }
+     }
+-    tracing::error!("security operation failed");
++    errors::log_failure(&error);
+     errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, path)
+ }
+ async fn read(state: Arc<AppState>, actor: AuthUser, query: SecurityQuery, path: &str) -> Response {
+@@ -119,9 +123,20 @@ pub async fn write(
+         Ok(c) => c,
+         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, uri.0.path()),
+     };
++    let target = match &command {
++        SecurityWrite::CreateRole(_) | SecurityWrite::CreateProfile(_) => None,
++        SecurityWrite::UpdateRole(r) | SecurityWrite::DeleteRole(r) => Some(r.ident_user_role),
++        SecurityWrite::UpdateProfile(p) | SecurityWrite::DeactivateProfile(p) => Some(p.ident_permission_profile),
++    };
++    super::request_log::record_id("target_id", target);
++    let created = target.is_none();
+     match state.repo.security_write(command, &actor.0).await {
+         Ok(serde_json::Value::Null) => errors::empty_body(StatusCode::OK),
+-        Ok(value) => Json(value).into_response(),
++        Ok(value) => {
++            // Updates already recorded their target above.
++            if created { super::request_log::record_id("target_id", value["ident"].as_i64()); }
++            Json(value).into_response()
++        }
+         Err(error) => failure(error, uri.0.path()),
+     }
+ }
+diff --git a/src/auth.rs b/src/auth.rs
+index 0d83279..1947be0 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -8,14 +8,15 @@
+ //!   * SHA-1 hex (kolom `password`) untuk login lama (authenticateUser)
+ //!   * SHA-256(salt+password) hex (kolom PWD+salt) untuk loginv2 / update
+ 
+-use hmac::Hmac;
+ use rand::RngCore;
+ use sha1::{Digest, Sha1};
+ use sha2::Sha256;
+ 
+-// HS512 via jsonwebtoken crate (ring backend) — tidak perlu Hmac manual,
+-// tapi Hmac/sha2 tetap dipakai untuk PasswordHelper SHA-256.
+-type _HmacSha512 = Hmac<Sha256>;
++/// OWASP ASVS 4.0.3 V2.1.1. Applies to new passwords only, never to login.
++pub const MIN_PASSWORD_CHARS: usize = 12;
++pub fn password_too_short(password: &str) -> bool {
++    password.chars().count() < MIN_PASSWORD_CHARS
++}
+ 
+ /// SecurityUtil.getSecurityKey() — random HS512 key per-boot, atau key statis test.
+ #[derive(Clone)]
+@@ -143,6 +144,13 @@ pub fn hash_password_sha256(salt: &str, password: &str) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn minimum_password_length_counts_characters_not_bytes() {
++        assert!(password_too_short("elevenchars"));
++        assert!(!password_too_short("twelve chars"));
++        assert!(password_too_short("éééééééé"));
++    }
++
+     #[test]
+     fn sha1_matches_java() {
+         // SHA-1("password") = 5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8
+diff --git a/src/config.rs b/src/config.rs
+index 64fe248..e09c39c 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -91,6 +91,14 @@ pub fn file_transfer() -> &'static FileTransferConfig {
+     FILE_TRANSFER.get_or_init(FileTransferConfig::from_env)
+ }
+ 
++/// REQUIRE_CURRENT_PASSWORD=true: changing your own password needs currentPassword.
++/// Off by default because existing clients do not send that field. Any value other
++/// than false turns it on, so a typo does not silently disable the check.
++pub fn require_current_password() -> bool {
++    static REQUIRED: OnceLock<bool> = OnceLock::new();
++    *REQUIRED.get_or_init(|| std::env::var("REQUIRE_CURRENT_PASSWORD").is_ok_and(|v| !matches!(v.trim(), "" | "false")))
++}
++
+ /// Inisialisasi eksplisit (dipanggil main agar env sudah final).
+ pub fn init() {
+     let _ = file_transfer();
+diff --git a/src/db/mod.rs b/src/db/mod.rs
+index fe2d37e..6f91177 100644
+--- a/src/db/mod.rs
++++ b/src/db/mod.rs
+@@ -84,6 +84,8 @@ pub trait Repository: Send + Sync {
+     }
+     /// Legacy/memory repositories keep the recorded contract fixture behavior.
+     /// PostgreSQL implements the current FunctionsAllowed service checks.
++    /// WARNING: this default allows every caller, so Oracle and memory have no
++    /// permission checks. Override it before exposing another backend.
+     fn require_function<'a>(&'a self, _email: &'a str, _function: &'a str, _minimum: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<()>>+Send+'a>> {
+         Box::pin(async { Ok(()) })
+     }
+@@ -133,6 +135,10 @@ pub trait Repository: Send + Sync {
+         ident_user: i64,
+         new_password: &'a str,
+     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send + 'a>>;
++    /// Change a password and record who did it. Backends without this keep the old behavior.
++    fn change_password_as<'a>(&'a self, ident_user: i64, new_password: &'a str, _actor: Option<i64>) -> RepoFuture<'a, Value> {
++        self.change_password(ident_user, new_password)
++    }
+     fn delete_user<'a>(
+         &'a self,
+         id: i64,
+diff --git a/src/db/password.rs b/src/db/password.rs
+index ba2ff70..2ed8df9 100644
+--- a/src/db/password.rs
++++ b/src/db/password.rs
+@@ -15,6 +15,14 @@ pub async fn encode(password: &str) -> Result<String> {
+     }).await?
+ }
+ 
++/// Spend the same work when there is no usable hash, so response time does not
++/// reveal which accounts exist.
++pub async fn verify_absent(password: &str) -> Result<()> {
++    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
++    let hash = HASH.get_or_try_init(|| encode("unused")).await?.clone();
++    verify(password, hash).await.map(|_| ())
++}
++
+ pub async fn verify(password: &str, encoded: String) -> Result<bool> {
+     let permit = SLOTS.acquire().await?;
+     let input = password.to_owned();
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..932467a 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -9,13 +9,17 @@ mod finance;
+ use crate::models::*;
+ use anyhow::{anyhow, ensure, Context, Result};
+ use serde_json::{json, Value};
+-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
++use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
+ use sqlx::{ConnectOptions, PgConnection, PgPool, Row};
+ use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, str::FromStr, time::Duration};
+ 
+ type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
+ 
++/// Same bound as the pool acquire timeout: a stuck statement must not hold a
++/// connection forever.
++const STATEMENT_TIMEOUT: &str = "SET statement_timeout='30s'";
++
+ pub struct PostgresRepo {
+     pub(super) pool: PgPool,
+ }
+@@ -27,7 +31,10 @@ impl PostgresRepo {
+         let rows = sqlx::query("SELECT pwd,password,salt,session_version::text,id FROM users WHERE email=$1
+             AND ident_master IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 LIMIT 2")
+             .bind(email).fetch_all(&self.pool).await?;
+-        let [row] = rows.as_slice() else { return Ok(None); };
++        let [row] = rows.as_slice() else {
++            super::password::verify_absent(password).await?;
++            return Ok(None);
++        };
+         let version: String = row.try_get(3)?;
+         let pwd = text(row,0)?;
+         if let Some(encoded) = pwd.as_ref().filter(|v| v.starts_with("$argon2id$")) {
+@@ -41,7 +48,10 @@ impl PostgresRepo {
+         } else {
+             text(row,1)?.is_some_and(|hash| crate::auth::authenticate_user_sha1(password,&hash))
+         };
+-        if !valid || password.is_empty() { return Ok(None); }
++        if !valid || password.is_empty() {
++            super::password::verify_absent(password).await?;
++            return Ok(None);
++        }
+         let id: i64 = row.try_get(4)?;
+         let encoded = super::password::encode(password).await?;
+         let mut tx = self.pool.begin().await?;
+@@ -91,6 +101,7 @@ impl PostgresRepo {
+             Ok("false") => false,
+             _ => return Err(anyhow!("POSTGRES_AUTO_MIGRATE must be true or false")),
+         };
++        check_tls(&options, std::env::var("DATABASE_REQUIRE_TLS").ok().as_deref())?;
+         let repo = Self::connect_with_options(options, migrate).await?;
+         if let Ok(seed) = std::env::var("POSTGRES_BOOTSTRAP_USER") {
+             if !seed.is_empty() {
+@@ -101,15 +112,27 @@ impl PostgresRepo {
+                     !email.trim().is_empty() && !password.is_empty(),
+                     "bootstrap email and password must not be empty"
+                 );
++                // Only a new account is checked: a leftover variable must not stop a restart.
++                ensure!(
++                    !crate::auth::password_too_short(password) || repo.user_exists(email).await?,
++                    "bootstrap password must have at least {} characters", crate::auth::MIN_PASSWORD_CHARS
++                );
+                 if repo.bootstrap_user(email, password).await? {
+                     tracing::info!("PostgreSQL bootstrap user created");
+                 }
++                tracing::warn!("POSTGRES_BOOTSTRAP_USER is set; remove it after the first login");
+             }
+         }
+         if let Ok(email)=std::env::var("POSTGRES_BOOTSTRAP_ADMIN_EMAIL") {
+             if !email.trim().is_empty() {
++                tracing::warn!("POSTGRES_BOOTSTRAP_ADMIN_EMAIL is set and grants administrator rights again at every start; remove it after provisioning");
+                 repo.grant_security_admin(&email).await?;
+-                tracing::info!("explicit PostgreSQL security administrator assignment ready");
++                // An inactive user, role or profile keeps the grant without effect.
++                if repo.require_function(&email, "UserAccount", 4).await.is_err() {
++                    tracing::warn!("administrator assignment has no effect: the user, role or profile is inactive");
++                } else {
++                    tracing::info!("explicit PostgreSQL security administrator assignment ready");
++                }
+             }
+         }
+         Ok(repo)
+@@ -129,7 +152,8 @@ impl PostgresRepo {
+             .acquire_timeout(Duration::from_secs(30))
+             .after_connect(|conn, _| {
+                 Box::pin(async move {
+-                    sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
++                    sqlx::query("SET TIME ZONE 'UTC'").execute(&mut *conn).await?;
++                    sqlx::query(STATEMENT_TIMEOUT).execute(conn).await?;
+                     Ok(())
+                 })
+             })
+@@ -143,9 +167,13 @@ impl PostgresRepo {
+             .context("connecting PostgreSQL repository")?;
+         if auto_migrate {
+             tracing::info!("checking PostgreSQL schema migrations");
+-            MIGRATOR.run(&pool).await.context(
++            // A migration may legitimately run longer than a request.
++            let mut conn = pool.acquire().await?;
++            sqlx::query("SET statement_timeout=0").execute(&mut *conn).await?;
++            MIGRATOR.run(&mut *conn).await.context(
+                 "applying PostgreSQL migrations; server will not start with a failed migration",
+             )?;
++            sqlx::query(STATEMENT_TIMEOUT).execute(&mut *conn).await?;
+             tracing::info!("PostgreSQL schema migrations ready");
+         }
+         // Also reject a missing/incompatible schema when migrations are disabled.
+@@ -175,6 +203,11 @@ impl PostgresRepo {
+         Ok(Self { pool })
+     }
+ 
++    async fn user_exists(&self, email: &str) -> Result<bool> {
++        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1)")
++            .bind(email).fetch_one(&self.pool).await?)
++    }
++
+     /// Explicit first-user bootstrap. Repeated startup never changes credentials.
+     pub async fn bootstrap_user(&self, email: &str, password: &str) -> Result<bool> {
+         ensure!(
+@@ -186,7 +219,8 @@ impl PostgresRepo {
+             .execute(&mut *tx)
+             .await?;
+         let exists: bool = sqlx::query_scalar(
+-            "SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL)",
++            // Revisions count too: a renamed first admin must not be created again.
++            "SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1)",
+         )
+         .bind(email)
+         .fetch_one(&mut *tx)
+@@ -214,6 +248,24 @@ impl PostgresRepo {
+     }
+ }
+ 
++/// The SQLx default (`prefer`) silently falls back to plaintext. Report it, or
++/// refuse to start with DATABASE_REQUIRE_TLS=true. Returns whether TLS is enforced.
++fn check_tls(options: &PgConnectOptions, required: Option<&str>) -> Result<bool> {
++    let required = match required {
++        None | Some("" | "false") => false,
++        Some("true") => true,
++        _ => return Err(anyhow!("DATABASE_REQUIRE_TLS must be true or false")),
++    };
++    let enforced = matches!(options.get_ssl_mode(),
++        PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull);
++    ensure!(enforced || !required,
++        "DATABASE_REQUIRE_TLS=true needs sslmode=require, verify-ca or verify-full in DATABASE_URL");
++    if !enforced {
++        tracing::warn!("PostgreSQL TLS is not enforced; set sslmode=require or stricter outside a private network");
++    }
++    Ok(enforced)
++}
++
+ // PostgreSQL timestamps retain the legacy wall-clock storage convention. The
+ // HTTP serializer remains json_shape, shared with Oracle. Monetary columns are
+ // read as TEXT so their precision is independent of any Rust floating type.
+@@ -325,7 +377,10 @@ fn user_from_row(row: &PgRow, strict: bool) -> Result<Value> {
+ }
+ 
+ pub(super) async fn raw_users(conn: &mut PgConnection) -> Result<Vec<Value>> {
+-    sqlx::query(&format!("SELECT {USER_COLS},{LC_COLS} FROM USERS ORDER BY ID"))
++    // Masters plus the rows a graph can reference; other revisions only add cost.
++    sqlx::query(&format!("SELECT {USER_COLS},{LC_COLS} FROM USERS WHERE ident_master IS NULL
++        OR id IN (SELECT user_id FROM permissionprofile WHERE user_id IS NOT NULL)
++        OR id IN (SELECT DISTINCT ident_lastupdateuser FROM users WHERE ident_lastupdateuser IS NOT NULL) ORDER BY ID"))
+         .fetch_all(conn).await?.iter().map(|row| user_from_row(row, false)).collect()
+ }
+ fn akun_from_row(row: &PgRow, strict: bool) -> Result<Value> {
+@@ -609,7 +664,9 @@ async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) ->
+         if p.trim().is_empty() { return Err(Rejected::Invalid.into()); }
+         (None, Some(super::password::encode(p).await?), None)
+     } else {
+-        let row = sqlx::query("SELECT SALT,PWD,PASSWORD FROM USERS WHERE ID=$1")
++        // A past revision holds a past password; only a pending one keeps its own.
++        let row = sqlx::query("SELECT SALT,PWD,PASSWORD FROM USERS WHERE ID=(SELECT CASE
++            WHEN ident_master IS NULL OR revision_effective_from IS NULL THEN id ELSE ident_master END FROM users WHERE id=$1)")
+             .bind(input.ident_entity).fetch_one(&mut *conn).await?;
+         (text(&row,0)?, text(&row,1)?, text(&row,2)?)
+     };
+@@ -658,17 +715,27 @@ async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) ->
+     Ok(value)
+ }
+ 
++/// Relations are repeated in every list row, so one long text multiplies the
++/// response size. 4,000 characters is the standard Oracle VARCHAR2 limit.
++const MAX_TEXT_CHARS: usize = 4_000;
++fn bounded_text(values: &[&Option<String>]) -> Result<()> {
++    ensure!(values.iter().all(|v| v.as_ref().is_none_or(|v| v.chars().count() <= MAX_TEXT_CHARS)), Rejected::Invalid);
++    Ok(())
++}
++
+ async fn save_account(
+     conn: &mut PgConnection,
+     req: AkunKeuanganRequest,
+     email: &str,
+     create: bool,
+ ) -> Result<Value> {
++    bounded_text(&[&req.name, &req.description])?;
+     let input = crate::lifecycle::LifecycleRequest::from_value(&req.lifecycle_entity).map_err(|_| Rejected::Invalid)?;
+-    let lc = converted_lifecycle(conn, "AKUNKEUANGAN", &input, req.actor_ident, create).await?;
+-    if !create {
++    // Check ownership first, so another user's account looks like a missing one.
++    if !create && input.ident_entity > 0 {
+         finance::lock_account(conn, input.ident_entity, req.actor_ident.ok_or(Rejected::Invalid)?).await?;
+     }
++    let lc = converted_lifecycle(conn, "AKUNKEUANGAN", &input, req.actor_ident, create).await?;
+     let number = if create {
+         Some(crate::util::create_account_number(req.account_type).map_err(|_| Rejected::Invalid)?)
+     } else {
+@@ -799,6 +866,7 @@ async fn save_category(
+     create: bool,
+ ) -> Result<Value> {
+     ensure!(!(create && cat.id > 0), "detached entity passed to persist");
++    bounded_text(&[&cat.category_name])?;
+     let id = if create {
+         lc_sql::next_seq(conn, "category_sequence").await?
+     } else {
+@@ -856,6 +924,7 @@ async fn save_transaksi(
+     create: bool,
+ ) -> Result<Value> {
+     ensure!(!(create && tk.id > 0), "detached entity passed to persist");
++    bounded_text(&[&tk.name, &tk.description, &tk.externalreference])?;
+     let id = if create {
+         lc_sql::next_seq(conn, "transaksikeuangan_sequence").await?
+     } else {
+@@ -949,6 +1018,7 @@ impl Repository for PostgresRepo {
+     fn remove_user<'a>(&'a self, email: &'a str, id: i64) -> BoxFut<'a, bool> {
+         Box::pin(async move {
+             let mut tx = self.pool.begin().await?;
++            super::postgres_security::lock_admins(&mut tx).await?;
+             super::postgres_security::require_function(&mut tx, email, "UserAccount", 4).await?;
+             let Some(row) = sqlx::query("SELECT email,ident_master,ident_revisionstate,
+                 revision_effective_from IS NULL AND revision_effective_to IS NULL
+@@ -989,7 +1059,9 @@ impl Repository for PostgresRepo {
+     fn update_user_model<'a>(&'a self,req:UsersRequest)->BoxFut<'a,Value> {
+         Box::pin(async move {
+             let mut tx=self.pool.begin().await?;
++            super::postgres_security::lock_admins(&mut tx).await?;
+             let raw=save_user(&mut tx,req,false).await?;
++            super::postgres_security::ensure_admin_remains(&mut tx).await?;
+             let model=super::postgres_security::assemble_user(&mut tx,raw).await?;
+             tx.commit().await?; Ok(model)
+         })
+@@ -1081,10 +1153,16 @@ impl Repository for PostgresRepo {
+         })
+     }
+     fn change_password<'a>(&'a self, id: i64, new_password: &'a str) -> BoxFut<'a, Value> {
++        self.change_password_as(id, new_password, None)
++    }
++    fn change_password_as<'a>(&'a self, id: i64, new_password: &'a str, actor: Option<i64>) -> BoxFut<'a, Value> {
+         Box::pin(async move {
++            // Hash before taking a connection and row lock: Argon2 work is queued.
++            let encoded = super::password::encode(new_password).await?;
+             let mut tx = self.pool.begin().await?;
+             lc_sql::lock_master(&mut tx, "USERS", id).await?;
+-            let lc = load_lifecycle(&mut tx, "USERS", id).await?;
++            let mut lc = load_lifecycle(&mut tx, "USERS", id).await?;
++            if actor.is_some() { lc.last_update_user_ident = actor; }
+             if lc.ident_master.is_some() || lc.revision_state.as_ref().map(|v|v.0)==Some(6) {
+                 return Err(Rejected::Missing.into());
+             }
+@@ -1092,7 +1170,6 @@ impl Repository for PostgresRepo {
+             let creates_revision = lc.ident_master.is_none()
+                 && !(lc.activation_type.as_ref().map(|v| v.0) == Some(5)
+                     && lc_sql::has_future(&mut tx, "USERS", id).await?);
+-            let encoded = super::password::encode(new_password).await?;
+             for (key, value) in &mut fields {
+                 match *key {
+                     "PWD" => *value = Some(encoded.clone()),
+@@ -1297,3 +1374,21 @@ impl Repository for PostgresRepo {
+         })
+     }
+ }
++
++#[cfg(test)]
++mod tls_tests {
++    use super::*;
++
++    #[test]
++    fn plaintext_fallback_is_reported_and_can_be_refused() {
++        let options = |mode: &str| PgConnectOptions::from_str(&format!("postgres://user@db.example.test/app{mode}")).unwrap();
++        for mode in ["?sslmode=disable", "?sslmode=allow", "?sslmode=prefer"] {
++            assert!(!check_tls(&options(mode), None).unwrap(), "{mode}");
++            assert!(check_tls(&options(mode), Some("true")).is_err(), "{mode}");
++        }
++        for mode in ["?sslmode=require", "?sslmode=verify-ca", "?sslmode=verify-full"] {
++            assert!(check_tls(&options(mode), Some("true")).unwrap(), "{mode}");
++        }
++        assert!(check_tls(&options("?sslmode=require"), Some("yes")).is_err());
++    }
++}
+diff --git a/src/db/postgres_security.rs b/src/db/postgres_security.rs
+index 647cde6..d2048bf 100644
+--- a/src/db/postgres_security.rs
++++ b/src/db/postgres_security.rs
+@@ -27,6 +27,24 @@ pub(super) async fn require_function(
+     Ok(())
+ }
+ 
++/// Serialize changes that can remove administrator rights (same key as the grant).
++pub(super) async fn lock_admins(conn: &mut PgConnection) -> Result<()> {
++    sqlx::query("SELECT pg_advisory_xact_lock(724891345013::bigint)").execute(conn).await?;
++    Ok(())
++}
++/// Call before commit, while holding `lock_admins`. Nobody could restore access otherwise.
++pub(super) async fn ensure_admin_remains(conn: &mut PgConnection) -> Result<()> {
++    let remains:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN useraccountpermissionprofile up ON up.user_id=u.id
++        JOIN permissionprofile_userrole pr ON pr.profile_id=up.profile_id
++        JOIN permissionprofile pp ON pp.id=up.profile_id AND (pp.deactivation_date IS NULL OR pp.deactivation_date>(now() AT TIME ZONE 'Asia/Jakarta')::date)
++        JOIN userrole r ON r.id=pr.role_id AND r.activation_status='Active'
++        JOIN userrolefunction rf ON rf.role_id=pr.role_id JOIN security_function f ON f.id=rf.function_id
++        WHERE u.ident_master IS NULL AND u.ident_activationtype=1 AND u.ident_revisionstate=1 AND f.function_name='UserAccount' AND rf.accesslevel_id>=4)")
++        .fetch_one(conn).await?;
++    if !remains { return Err(super::finance::Rejected::Conflict.into()); }
++    Ok(())
++}
++
+ async fn role(conn: &mut PgConnection, id: i64) -> Result<Value> {
+     SecurityGraph::load(conn).await?.role(id)
+ }
+@@ -287,6 +305,7 @@ impl PostgresRepo {
+         email: &str,
+     ) -> Result<Value> {
+         let mut tx = self.pool.begin().await?;
++        lock_admins(&mut tx).await?;
+         require_function(&mut tx, email, "UserAccount", 4).await?;
+         let actor = sqlx::query_scalar::<_, i64>(
+             "SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1",
+@@ -324,6 +343,7 @@ impl PostgresRepo {
+                 profile(&mut tx, id).await?
+             }
+         };
++        ensure_admin_remains(&mut tx).await?;
+         tx.commit().await?;
+         Ok(result)
+     }
+diff --git a/src/models.rs b/src/models.rs
+index 5246af1..9adc1f2 100644
+--- a/src/models.rs
++++ b/src/models.rs
+@@ -225,6 +225,9 @@ pub struct ChangePasswordRequest {
+     #[serde(rename = "newPassword")]
+     #[serde(default, deserialize_with = "js::optional_string")]
+     pub new_password: Option<String>,
++    #[serde(rename = "currentPassword")]
++    #[serde(default, deserialize_with = "js::optional_string", skip_serializing_if = "Option::is_none")]
++    pub current_password: Option<String>,
+ }
+ 
+ /// model/akunkeuangan/AkunKeuangan.java — POST/PUT /api/v1/akunkeuangan
+diff --git a/src/security.rs b/src/security.rs
+index 6c8caa6..f0b6dfa 100644
+--- a/src/security.rs
++++ b/src/security.rs
+@@ -242,6 +242,7 @@ pub fn bind_form<T: serde::de::DeserializeOwned + FormModel>(
+     is_form: bool,
+ ) -> anyhow::Result<T> {
+     let mut root = json!({});
++    let mut budget = MAX_GROWN_ELEMENTS;
+     for part in query.into_iter().chain(is_form.then_some(body)) {
+         for pair in part.split('&').filter(|p| !p.is_empty()) {
+             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+@@ -278,13 +279,17 @@ pub fn bind_form<T: serde::de::DeserializeOwned + FormModel>(
+                 continue;
+             }
+             anyhow::ensure!(tokens.len() <= 8, "invalid bean path");
+-            insert_property(&mut root, &tokens, Value::String(value))?;
++            insert_property(&mut root, &tokens, Value::String(value), &mut budget)?;
+         }
+     }
+     normalize_model_identity(&mut root, T::ID_FIELD, true)?;
+     Ok(serde_json::from_value(root)?)
+ }
+-fn insert_property(node: &mut Value, tokens: &[&str], value: Value) -> anyhow::Result<()> {
++/// Total array slots one request may create across nested indexes. A form without
++/// gaps cannot reach this within the 2 MiB request body limit.
++const MAX_GROWN_ELEMENTS: usize = 65_536;
++
++fn insert_property(node: &mut Value, tokens: &[&str], value: Value, budget: &mut usize) -> anyhow::Result<()> {
+     if tokens.is_empty() {
+         *node = value;
+         return Ok(());
+@@ -297,10 +302,12 @@ fn insert_property(node: &mut Value, tokens: &[&str], value: Value) -> anyhow::R
+         let array = node
+             .as_array_mut()
+             .ok_or_else(|| anyhow::anyhow!("invalid array binding"))?;
+-        while array.len() <= index {
+-            array.push(Value::Null);
++        if array.len() <= index {
++            *budget = budget.checked_sub(index + 1 - array.len())
++                .ok_or_else(|| anyhow::anyhow!("bean arrays exceed auto-grow budget"))?;
++            array.resize(index + 1, Value::Null);
+         }
+-        insert_property(&mut array[index], &tokens[1..], value)
++        insert_property(&mut array[index], &tokens[1..], value, budget)
+     } else {
+         if node.is_null() {
+             *node = json!({});
+@@ -312,6 +319,7 @@ fn insert_property(node: &mut Value, tokens: &[&str], value: Value) -> anyhow::R
+             map.entry(tokens[0]).or_insert(Value::Null),
+             &tokens[1..],
+             value,
++            budget,
+         )
+     }
+ }
+@@ -353,6 +361,20 @@ mod tests {
+         assert_eq!(profile.user_roles[0].ident_user_role, 7);
+     }
+     #[test]
++    fn sparse_nested_indexes_share_one_growth_budget() {
++        // Every pair creates up to 512 slots from about 50 bytes.
++        let sparse = |pairs: usize| (0..pairs)
++            .map(|i| format!("userRoles[{}].userRoleFunctions[255].accessLevel.x{}=1", i % 256, i))
++            .collect::<Vec<_>>().join("&");
++        let over_budget = |pairs| bind_form::<ProfileRequest>(None, &sparse(pairs), true)
++            .is_err_and(|e| e.to_string().contains("auto-grow budget"));
++        assert!(!over_budget(100));
++        assert!(over_budget(256));
++        // A complete form at the existing index limit still binds.
++        let dense = (0..256).map(|i| format!("userRoles[{i}].identUserRole={i}")).collect::<Vec<_>>().join("&");
++        assert_eq!(bind_form::<ProfileRequest>(None, &dense, true).unwrap().user_roles.len(), 256);
++    }
++    #[test]
+     fn invalid_forms_fail_before_repository_and_full_dtos_roundtrip() {
+         for form in [
+             "internal=maybe",
+diff --git a/src/util/jackson_serde.rs b/src/util/jackson_serde.rs
+index e9f13df..77fc363 100644
+--- a/src/util/jackson_serde.rs
++++ b/src/util/jackson_serde.rs
+@@ -27,13 +27,31 @@ impl std::fmt::Display for ExactDecimal {
+ 
+ pub mod exact_decimal {
+     use super::*;
++    /// Oracle NUMBER precision. PostgreSQL stores `1e131071` in a few bytes but
++    /// expands it to 131072 digits in every response.
++    const MAX_DIGITS:i64=38;
++    /// Check integer digits and scale from the text, without expanding the exponent.
++    fn bounded(number:serde_json::Number)->Result<ExactDecimal,&'static str> {
++        let text=number.to_string();
++        let unsigned=text.trim_start_matches('-');
++        let (mantissa,exponent)=unsigned.split_once(['e','E']).unwrap_or((unsigned,"0"));
++        let exponent=exponent.parse::<i64>().ok().filter(|v|v.abs()<=1_000_000).ok_or("BigDecimal out of range")?;
++        let (integer,fraction)=mantissa.split_once('.').unwrap_or((mantissa,""));
++        let zeros=if integer.trim_start_matches('0').is_empty()
++            {fraction.len()-fraction.trim_start_matches('0').len()} else {0};
++        let nonzero=mantissa.bytes().any(|b|matches!(b,b'1'..=b'9'));
++        let digits=integer.trim_start_matches('0').len() as i64-zeros as i64+exponent;
++        let scale=fraction.len() as i64-exponent;
++        if (nonzero && digits>MAX_DIGITS) || scale>MAX_DIGITS {return Err("BigDecimal out of range");}
++        Ok(ExactDecimal(number))
++    }
+     pub fn serialize<S:Serializer>(value:&Option<ExactDecimal>,s:S)->Result<S::Ok,S::Error> {
+         match value {None=>s.serialize_none(),Some(v)=>v.0.serialize(s)}
+     }
+     pub fn deserialize<'de,D:Deserializer<'de>>(d:D)->Result<Option<ExactDecimal>,D::Error> {
+         match Value::deserialize(d)? {
+             Value::Null=>Ok(None),
+-            Value::Number(v)=>Ok(Some(ExactDecimal(v))),
++            Value::Number(v)=>bounded(v).map(Some).map_err(D::Error::custom),
+             Value::String(v) if v.trim().is_empty()=>Ok(None),
+             Value::String(v)=> {
+                 let v=v.trim().trim_start_matches('+');
+@@ -47,7 +65,8 @@ pub mod exact_decimal {
+                 let mut canonical=format!("{}{}",sign,integer);
+                 if decimal.len()>1 && !decimal[1].is_empty() {canonical.push('.');canonical.push_str(decimal[1]);}
+                 if parts.len()>1 {canonical.push('e');canonical.push_str(parts[1]);}
+-                serde_json::from_str::<serde_json::Number>(&canonical).map(|n|Some(ExactDecimal(n))).map_err(D::Error::custom)
++                serde_json::from_str::<serde_json::Number>(&canonical).map_err(D::Error::custom)
++                    .and_then(|n|bounded(n).map(Some).map_err(D::Error::custom))
+             }, _=>Err(D::Error::custom("invalid BigDecimal")),
+         }
+     }
+@@ -101,12 +120,13 @@ pub fn parse_request<T: serde::de::DeserializeOwned>(body:&str)->serde_json::Res
+     fn normalize(value:&mut Value) {
+         match value {
+             Value::Object(map)=> {
+-                let mut identity=None;
++                let mut last=None;
+                 for (key,value) in map.iter_mut() {
+                     normalize(value);
+-                    if key=="id" || key=="entityIdent" {identity=Some(value.clone());}
++                    if key=="id" {last=Some("id");} else if key=="entityIdent" {last=Some("entityIdent");}
+                 }
+-                if let Some(mut identity)=identity {
++                // Move the winning value: cloning it copied the whole subtree at every level.
++                if let Some(mut identity)=last.and_then(|key|map.get_mut(key)).map(Value::take) {
+                     if identity.as_i64().map(|v|v<0).unwrap_or(false) {identity=Value::from(0);}
+                     map.remove("entityIdent"); map.insert("id".into(),identity);
+                 }
+@@ -295,6 +315,23 @@ mod tests {
+     use super::*;
+     use rust_decimal::Decimal;
+ 
++    #[test]
++    fn decimals_that_expand_in_responses_are_rejected() {
++        #[derive(serde::Deserialize)]
++        struct Amount { #[serde(deserialize_with = "exact_decimal::deserialize")] v: Option<ExactDecimal> }
++        let parse = |v: &str| serde_json::from_str::<Amount>(&format!(r#"{{"v":{v}}}"#)).map(|a| a.v.unwrap().to_string());
++        for ok in ["0", "-12.50", "1e2", "1e37", "0e30", "0.001", "123456789012345678901234567890.123456789",
++            "99999999999999999999999999999999999999", "1e-38"] {
++            assert!(parse(ok).is_ok(), "{ok}");
++            assert!(parse(&format!("\"{ok}\"")).is_ok(), "{ok}");
++        }
++        for bad in ["1e38", "1e131071", "-1e131071", "1e-39", "1e-16383", "1e99999999999999999999",
++            "100000000000000000000000000000000000000"] {
++            assert!(parse(bad).is_err(), "{bad}");
++            assert!(parse(&format!("\"{bad}\"")).is_err(), "{bad}");
++        }
++    }
++
+     #[test]
+     fn timestamp_null_is_json_null() {
+         let s = serde_json::to_string(&Wrapper { t: None }).unwrap();
+@@ -315,6 +352,22 @@ mod tests {
+         assert_eq!(s, r#"{"t":1729160000000}"#);
+     }
+ 
++    #[test]
++    fn nested_identities_are_normalized_without_copying_each_level() {
++        let parse = |body: &str| parse_request::<Value>(body).unwrap();
++        assert_eq!(parse(r#"{"entityIdent":3,"id":-7}"#), serde_json::json!({"id":0}));
++        assert_eq!(parse(r#"{"id":3,"entityIdent":{"id":-1,"x":1}}"#), serde_json::json!({"id":{"x":1,"id":0}}));
++        // Same size and depth; only the key decides whether identity handling runs.
++        let nested = |key: &str| format!("{}[{}]{}", format!(r#"{{"{key}":"#).repeat(100), vec!["1"; 50_000].join(","), "}".repeat(100));
++        let time = |body: String| (0..3).map(|_| {
++            let start = std::time::Instant::now();
++            parse(&body);
++            start.elapsed()
++        }).min().unwrap();
++        let (plain, identity) = (time(nested("xx")), time(nested("id")));
++        assert!(identity < plain * 10, "identity {identity:?}, plain {plain:?}");
++    }
++
+     #[test]
+     fn decimal_preserves_scale() {
+         let s = serde_json::to_string(&Wrapper3 {
+diff --git a/src/util/logging.rs b/src/util/logging.rs
+index 71a426f..fc7be58 100644
+--- a/src/util/logging.rs
++++ b/src/util/logging.rs
+@@ -22,6 +22,15 @@ impl Write for LogWriter {
+     }
+ }
+ 
++/// New log files are readable by the service user only. Existing files keep their mode.
++fn open_log(path: &std::path::Path) -> io::Result<File> {
++    let mut options = std::fs::OpenOptions::new();
++    options.create(true).append(true);
++    #[cfg(unix)]
++    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
++    options.open(path)
++}
++
+ pub fn init() -> anyhow::Result<()> {
+     let log_path = std::env::var("APP_LOG_FILE").ok().filter(|p| !p.is_empty());
+     let file = if let Some(path) = &log_path {
+@@ -29,8 +38,7 @@ pub fn init() -> anyhow::Result<()> {
+         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+             std::fs::create_dir_all(parent)?;
+         }
+-        Some(Arc::new(Mutex::new(std::fs::OpenOptions::new()
+-            .create(true).append(true).open(path)?)))
++        Some(Arc::new(Mutex::new(open_log(path)?)))
+     } else { None };
+     let writer = LogWriter(file);
+     tracing_subscriber::fmt().with_ansi(false)
+@@ -40,3 +48,20 @@ pub fn init() -> anyhow::Result<()> {
+     if let Some(path) = log_path { tracing::info!(path, "file logging enabled"); }
+     Ok(())
+ }
++
++#[cfg(all(test, unix))]
++mod tests {
++    use std::os::unix::fs::PermissionsExt;
++
++    #[test]
++    fn new_log_files_are_private_and_append_only() {
++        let path = std::env::temp_dir().join(format!("akun-log-{}", uuid::Uuid::new_v4()));
++        for line in ["a", "b"] {
++            std::io::Write::write_all(&mut super::open_log(&path).unwrap(), line.as_bytes()).unwrap();
++        }
++        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
++        let text = std::fs::read_to_string(&path).unwrap();
++        std::fs::remove_file(&path).unwrap();
++        assert_eq!((mode, text.as_str()), (0o600, "ab"));
++    }
++}
+diff --git a/tests/contract.rs b/tests/contract.rs
+index c6f406e..f5770d3 100644
+--- a/tests/contract.rs
++++ b/tests/contract.rs
+@@ -421,6 +421,25 @@ async fn missing_details_and_invalid_ids_match_spring_errors() {
+     }
+ }
+ 
++#[tokio::test]
++async fn new_passwords_need_twelve_characters_but_login_accepts_existing_ones() {
++    let h = Harness::new();
++    let user = |password: &str| format!(r#"{{"email":"new@example.test","name":"New","username":"new","password":"{password}","lifecycleEntity":{{"identActivationType":1}}}}"#);
++    for (path, body, expected) in [
++        ("/api/v2/user/change-password", r#"{"identUser":1,"newPassword":"elevenchars"}"#.to_string(), StatusCode::BAD_REQUEST),
++        ("/api/v2/user", user("elevenchars"), StatusCode::BAD_REQUEST),
++        ("/api/v2/user", user("twelve chars"), StatusCode::OK),
++        // The fixture password has eight characters and still works for login.
++        ("/api/v2/user/change-password", r#"{"identUser":1,"newPassword":"twelve chars"}"#.to_string(), StatusCode::OK),
++    ] {
++        let (status, _, _) = h.send(Request::builder().method("POST").uri(path)
++            .header(header::AUTHORIZATION, format!("Bearer {}", h.token()))
++            .header(header::CONTENT_TYPE, "application/json")
++            .body(Body::from(body)).unwrap()).await;
++        assert_eq!(status, expected, "{path}");
++    }
++}
++
+ #[tokio::test]
+ async fn json_endpoints_reject_unsupported_media_before_parsing() {
+     let h = Harness::new();
+@@ -435,6 +454,31 @@ async fn json_endpoints_reject_unsupported_media_before_parsing() {
+     }
+ }
+ 
++#[tokio::test]
++async fn change_password_verifies_the_current_password_when_it_is_sent() {
++    // A separate user, because all tests share one login window per email.
++    let email = "current@example.test";
++    let mem = db::memory::MemoryRepo::new();
++    mem.seed_user(1, email, TEST_PASSWORD, None);
++    let key = auth::SecurityKey::new(true);
++    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
++    let token = auth::generate_token(email, "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
++    let change = |body: String| h.send(Request::builder().method("POST")
++        .uri("/api/v2/user/change-password")
++        .header(header::AUTHORIZATION, format!("Bearer {token}"))
++        .header(header::CONTENT_TYPE, "application/json")
++        .body(Body::from(body)).unwrap());
++    for wrong in ["", "wrong"] {
++        let body = format!(r#"{{"identUser":1,"newPassword":"replacement-password","currentPassword":"{wrong}"}}"#);
++        assert_eq!(change(body).await.0, StatusCode::BAD_REQUEST);
++    }
++    let (status, _, _) = h.post_form("/api/v1/user/loginv2?email=current%40example.test&password=password").await;
++    assert_eq!(status, StatusCode::OK, "a rejected change must keep the password");
++    assert_eq!(change(r#"{"identUser":1,"newPassword":"replacement-password","currentPassword":"password"}"#.into()).await.0, StatusCode::OK);
++    // Existing clients do not send the field; REQUIRE_CURRENT_PASSWORD is off here.
++    assert_eq!(change(r#"{"identUser":1,"newPassword":"another-replacement"}"#.into()).await.0, StatusCode::OK);
++}
++
+ #[tokio::test]
+ async fn invalid_token_has_empty_body_and_security_headers() {
+     let h = Harness::new();
+@@ -457,6 +501,55 @@ fn request_property_names_match_java_dtos() {
+     assert_eq!(user.lifecycle_entity.unwrap()["identMaster"], 1);
+ }
+ 
++/// Collect log lines written on this thread while the guard is alive. The second
++/// dispatcher stops tracing from caching "disabled" for events that parallel tests
++/// reach first on threads without a subscriber.
++fn capture_logs() -> (Arc<std::sync::Mutex<Vec<u8>>>, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
++    #[derive(Clone)]
++    struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
++    impl std::io::Write for Buffer {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            self.0.lock().unwrap().extend_from_slice(bytes);
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
++    }
++    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
++    let writer = Buffer(lines.clone());
++    let guard = tracing::subscriber::set_default(tracing_subscriber::fmt()
++        .with_ansi(false).with_writer(move || writer.clone()).finish());
++    let second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
++    (lines, (guard, second))
++}
++
++#[tokio::test]
++async fn security_events_carry_database_ids_but_no_personal_data() {
++    // A separate user, because all tests share one login window per email.
++    let email = "audited@example.test";
++    let mem = db::memory::MemoryRepo::new();
++    mem.seed_user(1, email, TEST_PASSWORD, None);
++    let key = auth::SecurityKey::new(true);
++    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
++    let token = auth::generate_token(email, "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
++    let (lines, _guard) = capture_logs();
++    let take = || String::from_utf8(std::mem::take(&mut *lines.lock().unwrap())).unwrap();
++    h.post_form("/api/v1/user/loginv2?email=audited%40example.test&password=wrong").await;
++    let failed = take();
++    assert!(failed.contains("target_id=1") && failed.contains("invalid credentials"), "{failed}");
++    h.post_form("/api/v1/user/loginv2?email=missing%40example.test&password=wrong").await;
++    let unknown = take();
++    assert!(!unknown.contains("target_id="), "{unknown}");
++    h.send(Request::builder().method("POST").uri("/api/v2/user/change-password")
++        .header(header::AUTHORIZATION, format!("Bearer {token}"))
++        .header(header::CONTENT_TYPE, "application/json")
++        .body(Body::from(r#"{"identUser":1,"newPassword":"replacement-password"}"#)).unwrap()).await;
++    let changed = take();
++    assert!(changed.contains("actor_id=1") && changed.contains("target_id=1"), "{changed}");
++    for text in [failed, unknown, changed] {
++        assert!(!text.contains("example.test") && !text.contains("wrong") && !text.contains("replacement-password"), "{text}");
++    }
++}
++
+ #[tokio::test]
+ async fn login_accepts_servlet_form_parameters() {
+     let h = Harness::new();
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..9bb4e29 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -61,6 +61,46 @@ impl TestDb {
+     }
+ }
+ 
++/// Collect log lines written on this thread while the guard is alive. The second
++/// dispatcher stops tracing from caching "disabled" for events that parallel tests
++/// reach first on threads without a subscriber.
++fn capture_logs() -> (Arc<std::sync::Mutex<Vec<u8>>>, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
++    #[derive(Clone)]
++    struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
++    impl std::io::Write for Buffer {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            self.0.lock().unwrap().extend_from_slice(bytes);
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
++    }
++    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
++    let writer = Buffer(lines.clone());
++    let guard = tracing::subscriber::set_default(tracing_subscriber::fmt()
++        .with_ansi(false).with_writer(move || writer.clone()).finish());
++    let second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
++    (lines, (guard, second))
++}
++
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn database_errors_log_a_code_without_row_values() {
++    let db = TestDb::new().await;
++    let pool = db.pool().await;
++    sqlx::query("CREATE TABLE probe(email TEXT CONSTRAINT probe_email_key UNIQUE)").execute(&pool).await.unwrap();
++    let insert = "INSERT INTO probe VALUES('private@example.test')";
++    sqlx::query(insert).execute(&pool).await.unwrap();
++    let error = anyhow::Error::from(sqlx::query(insert).execute(&pool).await.unwrap_err()).context("saving");
++    let (lines, guard) = capture_logs();
++    akunkeuangan_service::api::errors::log_failure(&error);
++    drop(guard);
++    let text = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
++    assert!(text.contains("23505") && text.contains("probe_email_key"), "{text}");
++    assert!(!text.contains("private@example.test"), "{text}");
++    pool.close().await;
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_changes() {
+@@ -129,6 +169,32 @@ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn password_hashing_does_not_hold_pool_connections() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
++    let id = repo.resolve_actor_ident("admin@example.test").await.unwrap().unwrap();
++    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let changes: Vec<_> = (0..24).map(|_| {
++        let (repo, done) = (repo.clone(), done.clone());
++        tokio::spawn(async move {
++            repo.change_password(id, "replacement-password").await.unwrap();
++            done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        })
++    }).collect();
++    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++    // The pool has 15 connections. Hashing inside the transaction made this read
++    // wait behind every change that was already queued.
++    repo.fetch_user_by_id(id).await.unwrap().unwrap();
++    let finished = done.load(std::sync::atomic::Ordering::SeqCst);
++    assert!(finished < 8, "read waited for {finished} password changes");
++    for change in changes { change.await.unwrap(); }
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn failed_schema_migration_rolls_back_without_replacing_existing_tables() {
+@@ -163,6 +229,24 @@ async fn failed_schema_migration_rolls_back_without_replacing_existing_tables()
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn a_renamed_first_administrator_is_not_bootstrapped_again() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    assert!(repo.bootstrap_user("first@example.test", "initial-password").await.unwrap());
++    let id = repo.resolve_actor_ident("first@example.test").await.unwrap().unwrap();
++    let request: UsersRequest = serde_json::from_value(json!({"name":"Admin","email":"renamed@example.test","username":"renamed","password":"replacement-password",
++        "lifecycleEntity":{"identEntity":id,"activationType":{"identActivationType":1}}})).unwrap();
++    repo.update_user(request).await.unwrap();
++    assert!(!repo.bootstrap_user("first@example.test", "initial-password").await.unwrap());
++    assert!(!repo.authenticate_user_v2("first@example.test", "initial-password").await.unwrap());
++    // An operator can still add an administrator under a new address.
++    assert!(repo.bootstrap_user("recovery@example.test", "initial-password").await.unwrap());
++    drop(repo);
++    db.finish().await;
++}
++
+ fn account(name: &str, owner: i64, id: i64, activation: i64) -> AkunKeuanganRequest {
+     AkunKeuanganRequest {
+         name: Some(name.into()),
+@@ -175,6 +259,32 @@ fn account(name: &str, owner: i64, id: i64, activation: i64) -> AkunKeuanganRequ
+     }
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn oversized_text_is_rejected_before_it_is_repeated_in_lists() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    repo.bootstrap_user("owner@example.test", "initial-password").await.unwrap();
++    let owner = repo.resolve_actor_ident("owner@example.test").await.unwrap().unwrap();
++    let limit = "é".repeat(4_000);
++    let created = repo.create_akun_keuangan(account(&limit, owner, 0, 1), "owner@example.test").await.unwrap();
++    assert_eq!(created["name"], limit.as_str());
++    let long = format!("{limit}x");
++    let mut request = account("Account", owner, 0, 1);
++    request.description = Some(long.clone());
++    let invalid = |error: anyhow::Error| matches!(error.downcast_ref(), Some(akunkeuangan_service::db::finance::Rejected::Invalid));
++    assert!(invalid(repo.create_akun_keuangan(request, "owner@example.test").await.unwrap_err()));
++    let id = created["id"].as_i64().unwrap();
++    let category: CategoryRequest = serde_json::from_value(json!({"category_name":long,"category_type":1,"akunKeuangan":{"id":id}})).unwrap();
++    assert!(invalid(repo.create_category(category).await.unwrap_err()));
++    for field in ["name", "description", "externalreference"] {
++        let transaction: TransaksiKeuanganRequest = serde_json::from_value(json!({"idAkunKeuangan":id,"jenis":1,"nominal":1,(field):long})).unwrap();
++        assert!(invalid(repo.create_transaksi(transaction).await.unwrap_err()), "{field}");
++    }
++    drop(repo);
++    db.finish().await;
++}
++
+ /// The benchmark owns a disposable schema and uses synthetic data only.
+ /// BENCH_TRANSACTION_COUNT allows a small before/after comparison; default is
+ /// the real 100k-row workload, never a production database.
+@@ -273,6 +383,26 @@ async fn large_transaction_list_preserves_complete_legacy_response() {
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn editing_a_past_revision_does_not_restore_its_password() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    repo.bootstrap_user("member@example.test", "first-password").await.unwrap();
++    let id = repo.resolve_actor_ident("member@example.test").await.unwrap().unwrap();
++    let past = repo.fetch_user_by_id(id).await.unwrap().unwrap()["identRevision"].as_i64().unwrap();
++    repo.change_password(id, "second-password").await.unwrap();
++    let edit = |target: i64, activation: i64| serde_json::from_value::<UsersRequest>(json!({"name":"Member","email":"member@example.test",
++        "username":"member","lifecycleEntity":{"identEntity":target,"activationType":{"identActivationType":activation}}})).unwrap();
++    repo.update_user(edit(id, 5)).await.unwrap();
++    repo.update_user(edit(past, 5)).await.unwrap();
++    repo.update_user(edit(id, 1)).await.unwrap();
++    assert!(repo.authenticate_user_v2("member@example.test", "second-password").await.unwrap());
++    assert!(!repo.authenticate_user_v2("member@example.test", "first-password").await.unwrap());
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn postgres_lifecycle_relations_precision_passwords_and_rollback() {
+@@ -491,6 +621,33 @@ async fn postgres_lifecycle_relations_precision_passwords_and_rollback() {
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn a_blocked_statement_releases_its_connection() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    let pool = db.pool().await;
++    let mut blocker = pool.begin().await.unwrap();
++    sqlx::query("LOCK TABLE users IN ACCESS EXCLUSIVE MODE").execute(&mut *blocker).await.unwrap();
++    // The limit is 30 seconds. Both pooled connections and the one that ran the
++    // migrations must have it.
++    let blocked = both_time_out(&repo).await;
++    assert!(blocked, "statements must stop instead of waiting for the lock");
++    blocker.rollback().await.unwrap();
++    assert!(repo.fetch_all_users().await.unwrap().is_empty());
++    pool.close().await;
++    drop(repo);
++    db.finish().await;
++}
++async fn both_time_out(repo: &PostgresRepo) -> bool {
++    let limit = std::time::Duration::from_secs(45);
++    let (a, b) = tokio::join!(
++        tokio::time::timeout(limit, repo.fetch_all_users()),
++        tokio::time::timeout(limit, repo.session_version("nobody@example.test"))
++    );
++    matches!((a, b), (Ok(Err(_)), Ok(Err(_))))
++}
++
+ async fn send(
+     app: &Router,
+     method: &str,
+@@ -516,6 +673,27 @@ async fn send(
+     (status, serde_json::from_slice(&data).unwrap_or(Value::Null))
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn unusable_text_is_a_client_error() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    repo.bootstrap_user("owner@example.test", "initial-password").await.unwrap();
++    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
++    for path in ["/api/v1/user/login", "/api/v1/user/loginv2"] {
++        let (status, body) = send(&app, "POST", path, None, "email=owner%00%40example.test&password=x", "application/x-www-form-urlencoded").await;
++        assert_eq!((status, &body["status"]), (StatusCode::BAD_REQUEST, &json!(400)), "{path}");
++    }
++    repo.grant_security_admin("owner@example.test").await.unwrap();
++    let token = signed(&repo, "owner@example.test").await;
++    assert_eq!(send(&app, "GET", "/event/evententries?eventId=a%00b", Some(&token), "", "application/json").await.0, StatusCode::BAD_REQUEST);
++    let body = r#"{"name":"a\u0000b","accountType":1,"lifecycleEntity":{"identActivationType":1}}"#;
++    assert_eq!(send(&app, "POST", "/api/v1/akunkeuangan", Some(&token), body, "application/json").await.0, StatusCode::BAD_REQUEST);
++    drop(app);
++    drop(repo);
++    db.finish().await;
++}
++
+ async fn signed(repo:&PostgresRepo,email: &str) -> String {
+     auth::session_token(
+         email,
+@@ -528,6 +706,32 @@ async fn signed(repo:&PostgresRepo,email: &str) -> String {
+     .unwrap()
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn user_models_keep_their_last_editor_when_revisions_are_skipped() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    for email in ["admin@example.test", "member@example.test"] {
++        repo.bootstrap_user(email, "initial-password").await.unwrap();
++    }
++    let admin = repo.resolve_actor_ident("admin@example.test").await.unwrap().unwrap();
++    let member = repo.resolve_actor_ident("member@example.test").await.unwrap().unwrap();
++    let request: UsersRequest = serde_json::from_value(json!({"name":"Member","email":"member@example.test","username":"member",
++        "lifecycleEntity":{"identEntity":member,"activationType":{"identActivationType":1}}})).unwrap();
++    repo.update_user_model(UsersRequest { actor_ident: Some(admin), ..request }).await.unwrap();
++    for _ in 0..3 { repo.change_password(member, "replacement-password").await.unwrap(); }
++    let models = repo.fetch_all_user_models().await.unwrap();
++    assert_eq!(models.len(), 2);
++    let model = models.iter().find(|m| m["ident"] == member).unwrap();
++    assert!(model.to_string().contains("admin@example.test"), "{model}");
++    // The current revision is not a master row and must still be assembled.
++    let revision = repo.fetch_user_by_id(member).await.unwrap().unwrap()["identRevision"].as_i64().unwrap();
++    let raw = repo.fetch_user_by_id(revision).await.unwrap().unwrap();
++    assert_eq!(repo.user_model(raw).await.unwrap()["ident"], revision);
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_changes() {
+@@ -640,7 +844,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     .await;
+     assert_eq!(status, StatusCode::OK, "{profile}");
+     let profile_id = profile["identPermissionProfile"].as_i64().unwrap();
+-    let body = json!({"name":"Viewer","email":"viewer@example.test","username":"viewer","password":"initial",
++    let body = json!({"name":"Viewer","email":"viewer@example.test","username":"viewer","password":"initial-password",
+         "permissionProfiles":[{"xmlIdentifier":profile_id.to_string()}],"lifecycleEntity":{"activationType":{"identActivationType":1}}});
+     let (status, user) = send(&app, "POST", base, Some(&admin), &body.to_string(), jm).await;
+     assert_eq!(status, StatusCode::OK, "{user}");
+@@ -693,11 +897,11 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     assert!(after["updatedDate"].is_string());
+     for login in [false, true] {
+         let ok = if login {
+-            repo.authenticate_user_v2("viewer@example.test", "initial")
++            repo.authenticate_user_v2("viewer@example.test", "initial-password")
+                 .await
+                 .unwrap()
+         } else {
+-            repo.authenticate_user_by_email("viewer@example.test", "initial")
++            repo.authenticate_user_by_email("viewer@example.test", "initial-password")
+                 .await
+                 .unwrap()
+         };
+@@ -780,7 +984,7 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+         .await
+         .unwrap());
+     assert!(!repo
+-        .authenticate_user_v2("viewer@example.test", "initial")
++        .authenticate_user_v2("viewer@example.test", "initial-password")
+         .await
+         .unwrap());
+     let (_, fetched) = send(
+@@ -902,6 +1106,40 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn the_last_administrator_cannot_be_locked_out() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
++    let id = repo.resolve_actor_ident("admin@example.test").await.unwrap().unwrap();
++    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
++    let token = signed(&repo, "admin@example.test").await;
++    let model = send(&app, "GET", &format!("/api/v2/user/{id}"), Some(&token), "", "application/json").await.1;
++    let profile = model["permissionProfiles"][0]["identPermissionProfile"].as_i64().unwrap();
++    let user = |activation: i64, profiles: Value| json!({"name":"Admin","email":"admin@example.test","username":"admin@example.test",
++        "permissionProfiles":profiles,"lifecycleEntity":{"identEntity":id,"activationType":{"identActivationType":activation}}}).to_string();
++    let own = json!([{"identPermissionProfile":profile}]);
++    let form = "application/x-www-form-urlencoded";
++    let deactivate = format!("identPermissionProfile={profile}");
++    for (method, path, body, media) in [
++        ("PUT", "/api/v2/user", user(5, own.clone()), "application/json"),
++        ("PUT", "/api/v2/user", user(1, json!([])), "application/json"),
++        ("POST", "/api/v2/user/deactivate-permission-profile", deactivate.clone(), form),
++    ] {
++        assert_eq!(send(&app, method, path, Some(&token), &body, media).await.0, StatusCode::CONFLICT, "{body}");
++        repo.require_function("admin@example.test", "UserAccount", 4).await.unwrap();
++    }
++    // Ordinary edits still work, and a second administrator lifts the restriction.
++    assert_eq!(send(&app, "PUT", "/api/v2/user", Some(&token), &user(1, own.clone()), "application/json").await.0, StatusCode::OK);
++    repo.bootstrap_user("second@example.test", "initial-password").await.unwrap();
++    let token = signed(&repo, "second@example.test").await;
++    assert_eq!(send(&app, "PUT", "/api/v2/user", Some(&token), &user(5, own), "application/json").await.0, StatusCode::OK);
++    drop(app);
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn individual_permission_profiles_are_owned_cloned_and_rolled_back_atomically() {
+@@ -1005,6 +1243,34 @@ async fn individual_permission_profiles_are_owned_cloned_and_rolled_back_atomica
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn login_does_the_same_work_for_unknown_inactive_and_legacy_accounts() {
++    let db = TestDb::new().await;
++    let pool = db.pool().await;
++    let repo = db.repo().await;
++    repo.bootstrap_user("active@example.test", "initial-password").await.unwrap();
++    let salt = auth::new_password_salt();
++    sqlx::query("INSERT INTO users(id,email,pwd,salt,ident_activationtype,ident_revisionstate) VALUES
++        (900001,'legacy@example.test',$1,$2,1,1),(900002,'inactive@example.test',$1,$2,5,1)")
++        .bind(auth::hash_password_sha256(&salt, "initial-password")).bind(&salt).execute(&pool).await.unwrap();
++    let mut fastest = Vec::new();
++    for email in ["active@example.test", "missing@example.test", "inactive@example.test", "legacy@example.test"] {
++        let mut best = std::time::Duration::MAX;
++        for _ in 0..5 {
++            let start = std::time::Instant::now();
++            assert!(repo.login_session(email, "wrong-password", true).await.unwrap().is_none());
++            best = best.min(start.elapsed());
++        }
++        fastest.push(best);
++    }
++    // Without a dummy verification the difference is about a hundredfold.
++    assert!(fastest.iter().all(|t| *t * 3 > fastest[0]), "{fastest:?}");
++    pool.close().await;
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn security_upgrade_migrates_imported_credentials_and_requires_explicit_admin_grant() {
+@@ -1078,6 +1344,33 @@ async fn security_upgrade_migrates_imported_credentials_and_requires_explicit_ad
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn a_password_reset_records_the_administrator_who_did_it() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    for email in ["first@example.test", "second@example.test", "member@example.test"] {
++        repo.bootstrap_user(email, "initial-password").await.unwrap();
++    }
++    let id = |email: &'static str| { let repo = repo.clone(); async move { repo.resolve_actor_ident(email).await.unwrap().unwrap() } };
++    let (first, second, member) = (id("first@example.test").await, id("second@example.test").await, id("member@example.test").await);
++    let request: UsersRequest = serde_json::from_value(json!({"name":"Member","email":"member@example.test","username":"member",
++        "lifecycleEntity":{"identEntity":member,"activationType":{"identActivationType":1}}})).unwrap();
++    repo.update_user(UsersRequest { actor_ident: Some(first), ..request }).await.unwrap();
++    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
++    let token = signed(&repo, "second@example.test").await;
++    let body = json!({"identUser":member,"newPassword":"replacement-password"}).to_string();
++    let (status, _) = send(&app, "POST", "/api/v2/user/change-password", Some(&token), &body, "application/json").await;
++    assert_eq!(status, StatusCode::OK);
++    let user = repo.fetch_user_by_id(member).await.unwrap().unwrap();
++    assert_eq!(user["lastUpdateUserIdent"], second);
++    let revision = repo.fetch_user_by_id(user["identRevision"].as_i64().unwrap()).await.unwrap().unwrap();
++    assert_eq!(revision["lastUpdateUserIdent"], second);
++    drop(app);
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn postgres_http_contract_auth_validation_and_frontend_payloads() {
+@@ -1269,6 +1562,30 @@ async fn postgres_http_contract_auth_validation_and_frontend_payloads() {
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn account_updates_do_not_reveal_accounts_of_other_users() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    for email in ["owner@example.test", "other@example.test"] {
++        repo.bootstrap_user(email, "initial-password").await.unwrap();
++    }
++    let owner = repo.resolve_actor_ident("owner@example.test").await.unwrap().unwrap();
++    let created = repo.create_akun_keuangan(account("Account", owner, 0, 1), "owner@example.test").await.unwrap();
++    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
++    let token = signed(&repo, "other@example.test").await;
++    for id in [created["id"].as_i64().unwrap(), 9_999_999] {
++        for activation in [1, 99] {
++            let body = json!({"name":"x","lifecycleEntity":{"identEntity":id,"activationType":{"identActivationType":activation}}}).to_string();
++            assert_eq!(send(&app, "PUT", "/api/v1/akunkeuangan", Some(&token), &body, "application/json").await.0,
++                StatusCode::NOT_FOUND, "{body}");
++        }
++    }
++    drop(app);
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "disposable PostgreSQL required"]
+ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json() {
+@@ -1284,7 +1601,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+     let admin = signed(&repo,"admin@example.test").await;
+     let jm = "application/json";
+     let user = json!({"email":"member@example.test","name":"Member","username":"member",
+-        "password":"initial","lifecycleEntity":{"identActivationType":1}});
++        "password":"initial-password","lifecycleEntity":{"identActivationType":1}});
+     let (status, created) = send(
+         &app,
+         "POST",
+@@ -1361,7 +1678,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+         "POST",
+         "/api/v2/user/change-password",
+         Some(&member),
+-        &json!({"identUser":uid,"newPassword":"changed"}).to_string(),
++        &json!({"identUser":uid,"newPassword":"changed-password"}).to_string(),
+         jm,
+     )
+     .await;
+@@ -1372,7 +1689,7 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json()
+     let account = "/api/v1/akunkeuangan";
+     assert_eq!(send(&app,"GET",account,Some(&member),"",jm).await.0,StatusCode::UNAUTHORIZED);
+     let (status,login)=send(&app,"POST","/api/v1/user/loginv2",None,
+-        "email=member%40example.test&password=changed","application/x-www-form-urlencoded").await;
++        "email=member%40example.test&password=changed-password","application/x-www-form-urlencoded").await;
+     assert_eq!(status,StatusCode::OK);
+     let member=login["token"].as_str().unwrap().to_owned();
+     let cat = "/api/v1/category";

@@ -84,6 +84,8 @@ pub trait Repository: Send + Sync {
     }
     /// Legacy/memory repositories keep the recorded contract fixture behavior.
     /// PostgreSQL implements the current FunctionsAllowed service checks.
+    /// WARNING: this default allows every caller, so Oracle and memory have no
+    /// permission checks. Override it before exposing another backend.
     fn require_function<'a>(&'a self, _email: &'a str, _function: &'a str, _minimum: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<()>>+Send+'a>> {
         Box::pin(async { Ok(()) })
     }
@@ -133,6 +135,10 @@ pub trait Repository: Send + Sync {
         ident_user: i64,
         new_password: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send + 'a>>;
+    /// Change a password and record who did it. Backends without this keep the old behavior.
+    fn change_password_as<'a>(&'a self, ident_user: i64, new_password: &'a str, _actor: Option<i64>) -> RepoFuture<'a, Value> {
+        self.change_password(ident_user, new_password)
+    }
     fn delete_user<'a>(
         &'a self,
         id: i64,

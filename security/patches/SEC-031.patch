@@ -1,0 +1,29 @@
+diff --git a/SECURITY.md b/SECURITY.md
+index 85d7ad6..49c4f84 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -46,8 +46,9 @@ always verifies with its in-memory key.
+   Unsupported mutations return 405. The integration endpoint reports a
+   count only. External JMS delivery is outside this implementation.
+ 
+-Use PostgreSQL in production. Memory fixtures and Oracle are outside the
+-scope of these PostgreSQL checks. Keep database backups and test restores.
++Use PostgreSQL in production. The memory and Oracle backends do not enforce
++`UserAccount` permissions: any signed-in user can call administrator endpoints.
++They are outside the scope of these PostgreSQL checks. Keep database backups and test restores.
+ 
+ ## OWASP Top 10 (2025) control review
+ 
+diff --git a/src/db/mod.rs b/src/db/mod.rs
+index fe2d37e..e4f088b 100644
+--- a/src/db/mod.rs
++++ b/src/db/mod.rs
+@@ -84,6 +84,8 @@ pub trait Repository: Send + Sync {
+     }
+     /// Legacy/memory repositories keep the recorded contract fixture behavior.
+     /// PostgreSQL implements the current FunctionsAllowed service checks.
++    /// WARNING: this default allows every caller, so Oracle and memory have no
++    /// permission checks. Override it before exposing another backend.
+     fn require_function<'a>(&'a self, _email: &'a str, _function: &'a str, _minimum: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<()>>+Send+'a>> {
+         Box::pin(async { Ok(()) })
+     }

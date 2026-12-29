@@ -1,0 +1,71 @@
+diff --git a/src/util/jackson_serde.rs b/src/util/jackson_serde.rs
+index e9f13df..45ce350 100644
+--- a/src/util/jackson_serde.rs
++++ b/src/util/jackson_serde.rs
+@@ -27,13 +27,31 @@ impl std::fmt::Display for ExactDecimal {
+ 
+ pub mod exact_decimal {
+     use super::*;
++    /// Oracle NUMBER precision. PostgreSQL stores `1e131071` in a few bytes but
++    /// expands it to 131072 digits in every response.
++    const MAX_DIGITS:i64=38;
++    /// Check integer digits and scale from the text, without expanding the exponent.
++    fn bounded(number:serde_json::Number)->Result<ExactDecimal,&'static str> {
++        let text=number.to_string();
++        let unsigned=text.trim_start_matches('-');
++        let (mantissa,exponent)=unsigned.split_once(['e','E']).unwrap_or((unsigned,"0"));
++        let exponent=exponent.parse::<i64>().ok().filter(|v|v.abs()<=1_000_000).ok_or("BigDecimal out of range")?;
++        let (integer,fraction)=mantissa.split_once('.').unwrap_or((mantissa,""));
++        let zeros=if integer.trim_start_matches('0').is_empty()
++            {fraction.len()-fraction.trim_start_matches('0').len()} else {0};
++        let nonzero=mantissa.bytes().any(|b|matches!(b,b'1'..=b'9'));
++        let digits=integer.trim_start_matches('0').len() as i64-zeros as i64+exponent;
++        let scale=fraction.len() as i64-exponent;
++        if (nonzero && digits>MAX_DIGITS) || scale>MAX_DIGITS {return Err("BigDecimal out of range");}
++        Ok(ExactDecimal(number))
++    }
+     pub fn serialize<S:Serializer>(value:&Option<ExactDecimal>,s:S)->Result<S::Ok,S::Error> {
+         match value {None=>s.serialize_none(),Some(v)=>v.0.serialize(s)}
+     }
+     pub fn deserialize<'de,D:Deserializer<'de>>(d:D)->Result<Option<ExactDecimal>,D::Error> {
+         match Value::deserialize(d)? {
+             Value::Null=>Ok(None),
+-            Value::Number(v)=>Ok(Some(ExactDecimal(v))),
++            Value::Number(v)=>bounded(v).map(Some).map_err(D::Error::custom),
+             Value::String(v) if v.trim().is_empty()=>Ok(None),
+             Value::String(v)=> {
+                 let v=v.trim().trim_start_matches('+');
+@@ -47,7 +65,8 @@ pub mod exact_decimal {
+                 let mut canonical=format!("{}{}",sign,integer);
+                 if decimal.len()>1 && !decimal[1].is_empty() {canonical.push('.');canonical.push_str(decimal[1]);}
+                 if parts.len()>1 {canonical.push('e');canonical.push_str(parts[1]);}
+-                serde_json::from_str::<serde_json::Number>(&canonical).map(|n|Some(ExactDecimal(n))).map_err(D::Error::custom)
++                serde_json::from_str::<serde_json::Number>(&canonical).map_err(D::Error::custom)
++                    .and_then(|n|bounded(n).map(Some).map_err(D::Error::custom))
+             }, _=>Err(D::Error::custom("invalid BigDecimal")),
+         }
+     }
+@@ -295,6 +314,23 @@ mod tests {
+     use super::*;
+     use rust_decimal::Decimal;
+ 
++    #[test]
++    fn decimals_that_expand_in_responses_are_rejected() {
++        #[derive(serde::Deserialize)]
++        struct Amount { #[serde(deserialize_with = "exact_decimal::deserialize")] v: Option<ExactDecimal> }
++        let parse = |v: &str| serde_json::from_str::<Amount>(&format!(r#"{{"v":{v}}}"#)).map(|a| a.v.unwrap().to_string());
++        for ok in ["0", "-12.50", "1e2", "1e37", "0e30", "0.001", "123456789012345678901234567890.123456789",
++            "99999999999999999999999999999999999999", "1e-38"] {
++            assert!(parse(ok).is_ok(), "{ok}");
++            assert!(parse(&format!("\"{ok}\"")).is_ok(), "{ok}");
++        }
++        for bad in ["1e38", "1e131071", "-1e131071", "1e-39", "1e-16383", "1e99999999999999999999",
++            "100000000000000000000000000000000000000"] {
++            assert!(parse(bad).is_err(), "{bad}");
++            assert!(parse(&format!("\"{bad}\"")).is_err(), "{bad}");
++        }
++    }
++
+     #[test]
+     fn timestamp_null_is_json_null() {
+         let s = serde_json::to_string(&Wrapper { t: None }).unwrap();

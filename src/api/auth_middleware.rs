@@ -45,13 +45,25 @@ pub async fn authenticate(
             match state.repo.session_version(&email).await {
                 Ok(Some(current)) if current == version => (),
                 Ok(_) => return crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
-                Err(_) => return crate::api::errors::empty_body(StatusCode::SERVICE_UNAVAILABLE),
+                Err(error) => {
+                    crate::api::errors::log_failure(&error);
+                    return crate::api::errors::empty_body(StatusCode::SERVICE_UNAVAILABLE);
+                }
             }
-            req.extensions_mut().insert(AuthUser(email));
-            next.run(req).await
+            // Resolve the actor for changes (before they run) and for denied requests.
+            let reads = req.method().is_safe();
+            if !reads { record_actor(&state, &email).await; }
+            req.extensions_mut().insert(AuthUser(email.clone()));
+            let response = next.run(req).await;
+            if reads && response.status() == StatusCode::NOT_ACCEPTABLE { record_actor(&state, &email).await; }
+            response
         }
         None => crate::api::errors::empty_body(StatusCode::UNAUTHORIZED),
     }
+}
+
+async fn record_actor(state: &AppState, email: &str) {
+    super::request_log::record_id("actor_id", state.repo.resolve_actor_ident(email).await.ok().flatten());
 }
 
 #[cfg(test)]

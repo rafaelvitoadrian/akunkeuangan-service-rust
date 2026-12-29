@@ -1,0 +1,26 @@
+diff --git a/compose.postgres.external.yaml b/compose.postgres.external.yaml
+index d4e4dbd..7cd0adb 100644
+--- a/compose.postgres.external.yaml
++++ b/compose.postgres.external.yaml
+@@ -5,7 +5,7 @@ services:
+     image: ${AKUN_POSTGRES_IMAGE:-akunkeuangan-rs:postgres-local}
+     build:
+       context: .
+-      dockerfile: Dockerfile.postgres
++      dockerfile: Dockerfile
+     env_file:
+       - .env.postgres
+     environment:
+diff --git a/compose.postgres.yaml b/compose.postgres.yaml
+index b8235f6..3ebe9b9 100644
+--- a/compose.postgres.yaml
++++ b/compose.postgres.yaml
+@@ -20,7 +20,7 @@ services:
+     image: ${AKUN_POSTGRES_IMAGE:-akunkeuangan-rs:postgres-local}
+     build:
+       context: .
+-      dockerfile: Dockerfile.postgres
++      dockerfile: Dockerfile
+     depends_on:
+       postgres:
+         condition: service_healthy

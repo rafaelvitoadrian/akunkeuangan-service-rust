@@ -1,0 +1,37 @@
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..1f98431 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -129,6 +129,32 @@ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn password_hashing_does_not_hold_pool_connections() {
++    let db = TestDb::new().await;
++    let repo = Arc::new(db.repo().await);
++    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
++    let id = repo.resolve_actor_ident("admin@example.test").await.unwrap().unwrap();
++    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let changes: Vec<_> = (0..24).map(|_| {
++        let (repo, done) = (repo.clone(), done.clone());
++        tokio::spawn(async move {
++            repo.change_password(id, "replacement-password").await.unwrap();
++            done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        })
++    }).collect();
++    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++    // The pool has 15 connections. Hashing inside the transaction made this read
++    // wait behind every change that was already queued.
++    repo.fetch_user_by_id(id).await.unwrap().unwrap();
++    let finished = done.load(std::sync::atomic::Ordering::SeqCst);
++    assert!(finished < 8, "read waited for {finished} password changes");
++    for change in changes { change.await.unwrap(); }
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn failed_schema_migration_rolls_back_without_replacing_existing_tables() {

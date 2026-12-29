@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.1 - Unreleased
+
+Security release. Replace every 1.0.0 deployment.
+
+- Enforce record ownership and `UserAccount` permissions on user, account,
+  category, transaction and upload endpoints.
+- Upgrade legacy password hashes to Argon2id and rotate sessions after
+  credential changes.
+- Limit login attempts and gate builds on RustSec and Trivy checks.
+- Behavior changes: new passwords need 12 characters; text fields accept 4,000
+  characters and decimals 38 digits on each side; removing the last
+  administrator returns 409; Compose publishes the API on 127.0.0.1 only.
+
 ## 1.0.0 - 2026-11-06
 
 First prepared open-source release; public publication is a separate step.

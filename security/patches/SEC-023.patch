@@ -1,0 +1,29 @@
+diff --git a/.gitlab-ci.yml b/.gitlab-ci.yml
+index 6661ba7..b13079a 100644
+--- a/.gitlab-ci.yml
++++ b/.gitlab-ci.yml
+@@ -36,6 +36,15 @@ postgres-tests:
+     APP_UTC_OFFSET_MINUTES: "420"
+   script:
+     - sh scripts/publish-postgres-image.sh --check
++    # Same RustSec gate as .github/workflows/ci.yml; keep version and checksum in sync.
++    - |
++      set -eu
++      tool="cargo-deny-0.22.3-x86_64-unknown-linux-musl"
++      curl --fail --silent --show-error --location --retry 3 \
++        "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$tool.tar.gz" -o /tmp/cargo-deny.tar.gz
++      echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  /tmp/cargo-deny.tar.gz" | sha256sum -c -
++      tar -xzf /tmp/cargo-deny.tar.gz -C /tmp "$tool/cargo-deny"
++      PATH="/tmp/$tool:$PATH" cargo deny --locked --target x86_64-unknown-linux-musl check advisories
+     - cargo test --locked --no-default-features --features postgres
+     - cargo test --locked --no-default-features --features postgres --test postgres_repository -- --ignored
+ 
+@@ -66,6 +75,8 @@ postgres-image:
+     - VERSION=$(sh scripts/publish-postgres-image.sh --check)
+     - VERSION=$(sh scripts/publish-postgres-image.sh --check)
+     - docker build --pull --platform linux/amd64 --build-arg VERSION="$VERSION" --build-arg VCS_REF="$CI_COMMIT_SHA" --build-arg SOURCE="$CI_PROJECT_URL" --tag "$AKUNKEUANGAN_IMAGE:$CI_COMMIT_SHA" .
++    - apk add --no-cache curl python3
++    - sh scripts/scan-runtime.sh "$AKUNKEUANGAN_IMAGE:$CI_COMMIT_SHA"
+     - sh scripts/test-postgres-image.sh "$AKUNKEUANGAN_IMAGE:$CI_COMMIT_SHA"
+     - sh scripts/publish-postgres-image.sh
+   after_script:

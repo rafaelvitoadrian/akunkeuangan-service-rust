@@ -27,13 +27,31 @@ impl std::fmt::Display for ExactDecimal {
 
 pub mod exact_decimal {
     use super::*;
+    /// Oracle NUMBER precision. PostgreSQL stores `1e131071` in a few bytes but
+    /// expands it to 131072 digits in every response.
+    const MAX_DIGITS:i64=38;
+    /// Check integer digits and scale from the text, without expanding the exponent.
+    fn bounded(number:serde_json::Number)->Result<ExactDecimal,&'static str> {
+        let text=number.to_string();
+        let unsigned=text.trim_start_matches('-');
+        let (mantissa,exponent)=unsigned.split_once(['e','E']).unwrap_or((unsigned,"0"));
+        let exponent=exponent.parse::<i64>().ok().filter(|v|v.abs()<=1_000_000).ok_or("BigDecimal out of range")?;
+        let (integer,fraction)=mantissa.split_once('.').unwrap_or((mantissa,""));
+        let zeros=if integer.trim_start_matches('0').is_empty()
+            {fraction.len()-fraction.trim_start_matches('0').len()} else {0};
+        let nonzero=mantissa.bytes().any(|b|matches!(b,b'1'..=b'9'));
+        let digits=integer.trim_start_matches('0').len() as i64-zeros as i64+exponent;
+        let scale=fraction.len() as i64-exponent;
+        if (nonzero && digits>MAX_DIGITS) || scale>MAX_DIGITS {return Err("BigDecimal out of range");}
+        Ok(ExactDecimal(number))
+    }
     pub fn serialize<S:Serializer>(value:&Option<ExactDecimal>,s:S)->Result<S::Ok,S::Error> {
         match value {None=>s.serialize_none(),Some(v)=>v.0.serialize(s)}
     }
     pub fn deserialize<'de,D:Deserializer<'de>>(d:D)->Result<Option<ExactDecimal>,D::Error> {
         match Value::deserialize(d)? {
             Value::Null=>Ok(None),
-            Value::Number(v)=>Ok(Some(ExactDecimal(v))),
+            Value::Number(v)=>bounded(v).map(Some).map_err(D::Error::custom),
             Value::String(v) if v.trim().is_empty()=>Ok(None),
             Value::String(v)=> {
                 let v=v.trim().trim_start_matches('+');
@@ -47,7 +65,8 @@ pub mod exact_decimal {
                 let mut canonical=format!("{}{}",sign,integer);
                 if decimal.len()>1 && !decimal[1].is_empty() {canonical.push('.');canonical.push_str(decimal[1]);}
                 if parts.len()>1 {canonical.push('e');canonical.push_str(parts[1]);}
-                serde_json::from_str::<serde_json::Number>(&canonical).map(|n|Some(ExactDecimal(n))).map_err(D::Error::custom)
+                serde_json::from_str::<serde_json::Number>(&canonical).map_err(D::Error::custom)
+                    .and_then(|n|bounded(n).map(Some).map_err(D::Error::custom))
             }, _=>Err(D::Error::custom("invalid BigDecimal")),
         }
     }
@@ -101,12 +120,13 @@ pub fn parse_request<T: serde::de::DeserializeOwned>(body:&str)->serde_json::Res
     fn normalize(value:&mut Value) {
         match value {
             Value::Object(map)=> {
-                let mut identity=None;
+                let mut last=None;
                 for (key,value) in map.iter_mut() {
                     normalize(value);
-                    if key=="id" || key=="entityIdent" {identity=Some(value.clone());}
+                    if key=="id" {last=Some("id");} else if key=="entityIdent" {last=Some("entityIdent");}
                 }
-                if let Some(mut identity)=identity {
+                // Move the winning value: cloning it copied the whole subtree at every level.
+                if let Some(mut identity)=last.and_then(|key|map.get_mut(key)).map(Value::take) {
                     if identity.as_i64().map(|v|v<0).unwrap_or(false) {identity=Value::from(0);}
                     map.remove("entityIdent"); map.insert("id".into(),identity);
                 }
@@ -296,6 +316,23 @@ mod tests {
     use rust_decimal::Decimal;
 
     #[test]
+    fn decimals_that_expand_in_responses_are_rejected() {
+        #[derive(serde::Deserialize)]
+        struct Amount { #[serde(deserialize_with = "exact_decimal::deserialize")] v: Option<ExactDecimal> }
+        let parse = |v: &str| serde_json::from_str::<Amount>(&format!(r#"{{"v":{v}}}"#)).map(|a| a.v.unwrap().to_string());
+        for ok in ["0", "-12.50", "1e2", "1e37", "0e30", "0.001", "123456789012345678901234567890.123456789",
+            "99999999999999999999999999999999999999", "1e-38"] {
+            assert!(parse(ok).is_ok(), "{ok}");
+            assert!(parse(&format!("\"{ok}\"")).is_ok(), "{ok}");
+        }
+        for bad in ["1e38", "1e131071", "-1e131071", "1e-39", "1e-16383", "1e99999999999999999999",
+            "100000000000000000000000000000000000000"] {
+            assert!(parse(bad).is_err(), "{bad}");
+            assert!(parse(&format!("\"{bad}\"")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn timestamp_null_is_json_null() {
         let s = serde_json::to_string(&Wrapper { t: None }).unwrap();
         assert_eq!(s, r#"{"t":null}"#);
@@ -313,6 +350,22 @@ mod tests {
         let dt = Timestamp::from_millisecond(1729160000000).unwrap();
         let s = serde_json::to_string(&Wrapper2 { t: Some(dt) }).unwrap();
         assert_eq!(s, r#"{"t":1729160000000}"#);
+    }
+
+    #[test]
+    fn nested_identities_are_normalized_without_copying_each_level() {
+        let parse = |body: &str| parse_request::<Value>(body).unwrap();
+        assert_eq!(parse(r#"{"entityIdent":3,"id":-7}"#), serde_json::json!({"id":0}));
+        assert_eq!(parse(r#"{"id":3,"entityIdent":{"id":-1,"x":1}}"#), serde_json::json!({"id":{"x":1,"id":0}}));
+        // Same size and depth; only the key decides whether identity handling runs.
+        let nested = |key: &str| format!("{}[{}]{}", format!(r#"{{"{key}":"#).repeat(100), vec!["1"; 50_000].join(","), "}".repeat(100));
+        let time = |body: String| (0..3).map(|_| {
+            let start = std::time::Instant::now();
+            parse(&body);
+            start.elapsed()
+        }).min().unwrap();
+        let (plain, identity) = (time(nested("xx")), time(nested("id")));
+        assert!(identity < plain * 10, "identity {identity:?}, plain {plain:?}");
     }
 
     #[test]

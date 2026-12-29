@@ -1,0 +1,77 @@
+diff --git a/src/security.rs b/src/security.rs
+index 6c8caa6..f0b6dfa 100644
+--- a/src/security.rs
++++ b/src/security.rs
+@@ -242,6 +242,7 @@ pub fn bind_form<T: serde::de::DeserializeOwned + FormModel>(
+     is_form: bool,
+ ) -> anyhow::Result<T> {
+     let mut root = json!({});
++    let mut budget = MAX_GROWN_ELEMENTS;
+     for part in query.into_iter().chain(is_form.then_some(body)) {
+         for pair in part.split('&').filter(|p| !p.is_empty()) {
+             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+@@ -278,13 +279,17 @@ pub fn bind_form<T: serde::de::DeserializeOwned + FormModel>(
+                 continue;
+             }
+             anyhow::ensure!(tokens.len() <= 8, "invalid bean path");
+-            insert_property(&mut root, &tokens, Value::String(value))?;
++            insert_property(&mut root, &tokens, Value::String(value), &mut budget)?;
+         }
+     }
+     normalize_model_identity(&mut root, T::ID_FIELD, true)?;
+     Ok(serde_json::from_value(root)?)
+ }
+-fn insert_property(node: &mut Value, tokens: &[&str], value: Value) -> anyhow::Result<()> {
++/// Total array slots one request may create across nested indexes. A form without
++/// gaps cannot reach this within the 2 MiB request body limit.
++const MAX_GROWN_ELEMENTS: usize = 65_536;
++
++fn insert_property(node: &mut Value, tokens: &[&str], value: Value, budget: &mut usize) -> anyhow::Result<()> {
+     if tokens.is_empty() {
+         *node = value;
+         return Ok(());
+@@ -297,10 +302,12 @@ fn insert_property(node: &mut Value, tokens: &[&str], value: Value) -> anyhow::R
+         let array = node
+             .as_array_mut()
+             .ok_or_else(|| anyhow::anyhow!("invalid array binding"))?;
+-        while array.len() <= index {
+-            array.push(Value::Null);
++        if array.len() <= index {
++            *budget = budget.checked_sub(index + 1 - array.len())
++                .ok_or_else(|| anyhow::anyhow!("bean arrays exceed auto-grow budget"))?;
++            array.resize(index + 1, Value::Null);
+         }
+-        insert_property(&mut array[index], &tokens[1..], value)
++        insert_property(&mut array[index], &tokens[1..], value, budget)
+     } else {
+         if node.is_null() {
+             *node = json!({});
+@@ -312,6 +319,7 @@ fn insert_property(node: &mut Value, tokens: &[&str], value: Value) -> anyhow::R
+             map.entry(tokens[0]).or_insert(Value::Null),
+             &tokens[1..],
+             value,
++            budget,
+         )
+     }
+ }
+@@ -353,6 +361,20 @@ mod tests {
+         assert_eq!(profile.user_roles[0].ident_user_role, 7);
+     }
+     #[test]
++    fn sparse_nested_indexes_share_one_growth_budget() {
++        // Every pair creates up to 512 slots from about 50 bytes.
++        let sparse = |pairs: usize| (0..pairs)
++            .map(|i| format!("userRoles[{}].userRoleFunctions[255].accessLevel.x{}=1", i % 256, i))
++            .collect::<Vec<_>>().join("&");
++        let over_budget = |pairs| bind_form::<ProfileRequest>(None, &sparse(pairs), true)
++            .is_err_and(|e| e.to_string().contains("auto-grow budget"));
++        assert!(!over_budget(100));
++        assert!(over_budget(256));
++        // A complete form at the existing index limit still binds.
++        let dense = (0..256).map(|i| format!("userRoles[{i}].identUserRole={i}")).collect::<Vec<_>>().join("&");
++        assert_eq!(bind_form::<ProfileRequest>(None, &dense, true).unwrap().user_roles.len(), 256);
++    }
++    #[test]
+     fn invalid_forms_fail_before_repository_and_full_dtos_roundtrip() {
+         for form in [
+             "internal=maybe",

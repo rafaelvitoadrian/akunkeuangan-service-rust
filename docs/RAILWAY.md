@@ -32,8 +32,12 @@ Deployment berjalan bergantian agar run lama tidak menimpa run baru.
 
 Gunakan URL private jika PostgreSQL berada di project dan environment yang sama.
 Untuk API dan PostgreSQL di project terpisah, simpan `DATABASE_PUBLIC_URL`
-PostgreSQL sebagai `DATABASE_URL` di Variables service API. Gunakan TLS
-untuk koneksi lintas project.
+PostgreSQL sebagai `DATABASE_URL` di Variables service API. Koneksi lintas
+project wajib memakai TLS: tambahkan `?sslmode=require` pada URL dan isi
+`DATABASE_REQUIRE_TLS=true` agar service menolak start tanpa TLS. Tanpa
+`sslmode`, driver dapat kembali ke koneksi tanpa enkripsi. `require` tidak
+memeriksa identitas server; gunakan `verify-full` dengan `PGSSLROOTCERT`
+bila CA dan hostname sertifikat sudah Anda pastikan cocok.
 `DATABASE_PASSWORD` tidak perlu diisi jika password sudah ada dalam URL;
 hapus nilai lama karena variable ini akan menimpa password dari URL.
 Aplikasi mendengarkan `0.0.0.0` dan mengutamakan `PORT` dari Railway.

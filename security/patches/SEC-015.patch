@@ -1,0 +1,78 @@
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..dc9e58f 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -16,6 +16,10 @@ use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, str::FromSt
+ type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
+ 
++/// Same bound as the pool acquire timeout: a stuck statement must not hold a
++/// connection forever.
++const STATEMENT_TIMEOUT: &str = "SET statement_timeout='30s'";
++
+ pub struct PostgresRepo {
+     pub(super) pool: PgPool,
+ }
+@@ -129,7 +133,8 @@ impl PostgresRepo {
+             .acquire_timeout(Duration::from_secs(30))
+             .after_connect(|conn, _| {
+                 Box::pin(async move {
+-                    sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
++                    sqlx::query("SET TIME ZONE 'UTC'").execute(&mut *conn).await?;
++                    sqlx::query(STATEMENT_TIMEOUT).execute(conn).await?;
+                     Ok(())
+                 })
+             })
+@@ -143,9 +148,13 @@ impl PostgresRepo {
+             .context("connecting PostgreSQL repository")?;
+         if auto_migrate {
+             tracing::info!("checking PostgreSQL schema migrations");
+-            MIGRATOR.run(&pool).await.context(
++            // A migration may legitimately run longer than a request.
++            let mut conn = pool.acquire().await?;
++            sqlx::query("SET statement_timeout=0").execute(&mut *conn).await?;
++            MIGRATOR.run(&mut *conn).await.context(
+                 "applying PostgreSQL migrations; server will not start with a failed migration",
+             )?;
++            sqlx::query(STATEMENT_TIMEOUT).execute(&mut *conn).await?;
+             tracing::info!("PostgreSQL schema migrations ready");
+         }
+         // Also reject a missing/incompatible schema when migrations are disabled.
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..7ebc605 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -491,6 +491,33 @@ async fn postgres_lifecycle_relations_precision_passwords_and_rollback() {
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn a_blocked_statement_releases_its_connection() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    let pool = db.pool().await;
++    let mut blocker = pool.begin().await.unwrap();
++    sqlx::query("LOCK TABLE users IN ACCESS EXCLUSIVE MODE").execute(&mut *blocker).await.unwrap();
++    // The limit is 30 seconds. Both pooled connections and the one that ran the
++    // migrations must have it.
++    let blocked = both_time_out(&repo).await;
++    assert!(blocked, "statements must stop instead of waiting for the lock");
++    blocker.rollback().await.unwrap();
++    assert!(repo.fetch_all_users().await.unwrap().is_empty());
++    pool.close().await;
++    drop(repo);
++    db.finish().await;
++}
++async fn both_time_out(repo: &PostgresRepo) -> bool {
++    let limit = std::time::Duration::from_secs(45);
++    let (a, b) = tokio::join!(
++        tokio::time::timeout(limit, repo.fetch_all_users()),
++        tokio::time::timeout(limit, repo.session_version("nobody@example.test"))
++    );
++    matches!((a, b), (Ok(Err(_)), Ok(Err(_))))
++}
++
+ async fn send(
+     app: &Router,
+     method: &str,

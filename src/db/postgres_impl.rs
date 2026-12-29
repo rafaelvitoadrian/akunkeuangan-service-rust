@@ -9,12 +9,16 @@ mod finance;
 use crate::models::*;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::{ConnectOptions, PgConnection, PgPool, Row};
 use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, str::FromStr, time::Duration};
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
+
+/// Same bound as the pool acquire timeout: a stuck statement must not hold a
+/// connection forever.
+const STATEMENT_TIMEOUT: &str = "SET statement_timeout='30s'";
 
 pub struct PostgresRepo {
     pub(super) pool: PgPool,
@@ -27,7 +31,10 @@ impl PostgresRepo {
         let rows = sqlx::query("SELECT pwd,password,salt,session_version::text,id FROM users WHERE email=$1
             AND ident_master IS NULL AND ident_activationtype=1 AND ident_revisionstate=1 LIMIT 2")
             .bind(email).fetch_all(&self.pool).await?;
-        let [row] = rows.as_slice() else { return Ok(None); };
+        let [row] = rows.as_slice() else {
+            super::password::verify_absent(password).await?;
+            return Ok(None);
+        };
         let version: String = row.try_get(3)?;
         let pwd = text(row,0)?;
         if let Some(encoded) = pwd.as_ref().filter(|v| v.starts_with("$argon2id$")) {
@@ -41,7 +48,10 @@ impl PostgresRepo {
         } else {
             text(row,1)?.is_some_and(|hash| crate::auth::authenticate_user_sha1(password,&hash))
         };
-        if !valid || password.is_empty() { return Ok(None); }
+        if !valid || password.is_empty() {
+            super::password::verify_absent(password).await?;
+            return Ok(None);
+        }
         let id: i64 = row.try_get(4)?;
         let encoded = super::password::encode(password).await?;
         let mut tx = self.pool.begin().await?;
@@ -91,6 +101,7 @@ impl PostgresRepo {
             Ok("false") => false,
             _ => return Err(anyhow!("POSTGRES_AUTO_MIGRATE must be true or false")),
         };
+        check_tls(&options, std::env::var("DATABASE_REQUIRE_TLS").ok().as_deref())?;
         let repo = Self::connect_with_options(options, migrate).await?;
         if let Ok(seed) = std::env::var("POSTGRES_BOOTSTRAP_USER") {
             if !seed.is_empty() {
@@ -101,15 +112,27 @@ impl PostgresRepo {
                     !email.trim().is_empty() && !password.is_empty(),
                     "bootstrap email and password must not be empty"
                 );
+                // Only a new account is checked: a leftover variable must not stop a restart.
+                ensure!(
+                    !crate::auth::password_too_short(password) || repo.user_exists(email).await?,
+                    "bootstrap password must have at least {} characters", crate::auth::MIN_PASSWORD_CHARS
+                );
                 if repo.bootstrap_user(email, password).await? {
                     tracing::info!("PostgreSQL bootstrap user created");
                 }
+                tracing::warn!("POSTGRES_BOOTSTRAP_USER is set; remove it after the first login");
             }
         }
         if let Ok(email)=std::env::var("POSTGRES_BOOTSTRAP_ADMIN_EMAIL") {
             if !email.trim().is_empty() {
+                tracing::warn!("POSTGRES_BOOTSTRAP_ADMIN_EMAIL is set and grants administrator rights again at every start; remove it after provisioning");
                 repo.grant_security_admin(&email).await?;
-                tracing::info!("explicit PostgreSQL security administrator assignment ready");
+                // An inactive user, role or profile keeps the grant without effect.
+                if repo.require_function(&email, "UserAccount", 4).await.is_err() {
+                    tracing::warn!("administrator assignment has no effect: the user, role or profile is inactive");
+                } else {
+                    tracing::info!("explicit PostgreSQL security administrator assignment ready");
+                }
             }
         }
         Ok(repo)
@@ -129,7 +152,8 @@ impl PostgresRepo {
             .acquire_timeout(Duration::from_secs(30))
             .after_connect(|conn, _| {
                 Box::pin(async move {
-                    sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
+                    sqlx::query("SET TIME ZONE 'UTC'").execute(&mut *conn).await?;
+                    sqlx::query(STATEMENT_TIMEOUT).execute(conn).await?;
                     Ok(())
                 })
             })
@@ -143,9 +167,13 @@ impl PostgresRepo {
             .context("connecting PostgreSQL repository")?;
         if auto_migrate {
             tracing::info!("checking PostgreSQL schema migrations");
-            MIGRATOR.run(&pool).await.context(
+            // A migration may legitimately run longer than a request.
+            let mut conn = pool.acquire().await?;
+            sqlx::query("SET statement_timeout=0").execute(&mut *conn).await?;
+            MIGRATOR.run(&mut *conn).await.context(
                 "applying PostgreSQL migrations; server will not start with a failed migration",
             )?;
+            sqlx::query(STATEMENT_TIMEOUT).execute(&mut *conn).await?;
             tracing::info!("PostgreSQL schema migrations ready");
         }
         // Also reject a missing/incompatible schema when migrations are disabled.
@@ -175,6 +203,11 @@ impl PostgresRepo {
         Ok(Self { pool })
     }
 
+    async fn user_exists(&self, email: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1)")
+            .bind(email).fetch_one(&self.pool).await?)
+    }
+
     /// Explicit first-user bootstrap. Repeated startup never changes credentials.
     pub async fn bootstrap_user(&self, email: &str, password: &str) -> Result<bool> {
         ensure!(
@@ -186,7 +219,8 @@ impl PostgresRepo {
             .execute(&mut *tx)
             .await?;
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL)",
+            // Revisions count too: a renamed first admin must not be created again.
+            "SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1)",
         )
         .bind(email)
         .fetch_one(&mut *tx)
@@ -212,6 +246,24 @@ impl PostgresRepo {
         tx.commit().await?;
         Ok(true)
     }
+}
+
+/// The SQLx default (`prefer`) silently falls back to plaintext. Report it, or
+/// refuse to start with DATABASE_REQUIRE_TLS=true. Returns whether TLS is enforced.
+fn check_tls(options: &PgConnectOptions, required: Option<&str>) -> Result<bool> {
+    let required = match required {
+        None | Some("" | "false") => false,
+        Some("true") => true,
+        _ => return Err(anyhow!("DATABASE_REQUIRE_TLS must be true or false")),
+    };
+    let enforced = matches!(options.get_ssl_mode(),
+        PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull);
+    ensure!(enforced || !required,
+        "DATABASE_REQUIRE_TLS=true needs sslmode=require, verify-ca or verify-full in DATABASE_URL");
+    if !enforced {
+        tracing::warn!("PostgreSQL TLS is not enforced; set sslmode=require or stricter outside a private network");
+    }
+    Ok(enforced)
 }
 
 // PostgreSQL timestamps retain the legacy wall-clock storage convention. The
@@ -325,7 +377,10 @@ fn user_from_row(row: &PgRow, strict: bool) -> Result<Value> {
 }
 
 pub(super) async fn raw_users(conn: &mut PgConnection) -> Result<Vec<Value>> {
-    sqlx::query(&format!("SELECT {USER_COLS},{LC_COLS} FROM USERS ORDER BY ID"))
+    // Masters plus the rows a graph can reference; other revisions only add cost.
+    sqlx::query(&format!("SELECT {USER_COLS},{LC_COLS} FROM USERS WHERE ident_master IS NULL
+        OR id IN (SELECT user_id FROM permissionprofile WHERE user_id IS NOT NULL)
+        OR id IN (SELECT DISTINCT ident_lastupdateuser FROM users WHERE ident_lastupdateuser IS NOT NULL) ORDER BY ID"))
         .fetch_all(conn).await?.iter().map(|row| user_from_row(row, false)).collect()
 }
 fn akun_from_row(row: &PgRow, strict: bool) -> Result<Value> {
@@ -609,7 +664,9 @@ async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) -> 
         if p.trim().is_empty() { return Err(Rejected::Invalid.into()); }
         (None, Some(super::password::encode(p).await?), None)
     } else {
-        let row = sqlx::query("SELECT SALT,PWD,PASSWORD FROM USERS WHERE ID=$1")
+        // A past revision holds a past password; only a pending one keeps its own.
+        let row = sqlx::query("SELECT SALT,PWD,PASSWORD FROM USERS WHERE ID=(SELECT CASE
+            WHEN ident_master IS NULL OR revision_effective_from IS NULL THEN id ELSE ident_master END FROM users WHERE id=$1)")
             .bind(input.ident_entity).fetch_one(&mut *conn).await?;
         (text(&row,0)?, text(&row,1)?, text(&row,2)?)
     };
@@ -658,17 +715,27 @@ async fn save_user(conn: &mut PgConnection, req: UsersRequest, create: bool) -> 
     Ok(value)
 }
 
+/// Relations are repeated in every list row, so one long text multiplies the
+/// response size. 4,000 characters is the standard Oracle VARCHAR2 limit.
+const MAX_TEXT_CHARS: usize = 4_000;
+fn bounded_text(values: &[&Option<String>]) -> Result<()> {
+    ensure!(values.iter().all(|v| v.as_ref().is_none_or(|v| v.chars().count() <= MAX_TEXT_CHARS)), Rejected::Invalid);
+    Ok(())
+}
+
 async fn save_account(
     conn: &mut PgConnection,
     req: AkunKeuanganRequest,
     email: &str,
     create: bool,
 ) -> Result<Value> {
+    bounded_text(&[&req.name, &req.description])?;
     let input = crate::lifecycle::LifecycleRequest::from_value(&req.lifecycle_entity).map_err(|_| Rejected::Invalid)?;
-    let lc = converted_lifecycle(conn, "AKUNKEUANGAN", &input, req.actor_ident, create).await?;
-    if !create {
+    // Check ownership first, so another user's account looks like a missing one.
+    if !create && input.ident_entity > 0 {
         finance::lock_account(conn, input.ident_entity, req.actor_ident.ok_or(Rejected::Invalid)?).await?;
     }
+    let lc = converted_lifecycle(conn, "AKUNKEUANGAN", &input, req.actor_ident, create).await?;
     let number = if create {
         Some(crate::util::create_account_number(req.account_type).map_err(|_| Rejected::Invalid)?)
     } else {
@@ -799,6 +866,7 @@ async fn save_category(
     create: bool,
 ) -> Result<Value> {
     ensure!(!(create && cat.id > 0), "detached entity passed to persist");
+    bounded_text(&[&cat.category_name])?;
     let id = if create {
         lc_sql::next_seq(conn, "category_sequence").await?
     } else {
@@ -856,6 +924,7 @@ async fn save_transaksi(
     create: bool,
 ) -> Result<Value> {
     ensure!(!(create && tk.id > 0), "detached entity passed to persist");
+    bounded_text(&[&tk.name, &tk.description, &tk.externalreference])?;
     let id = if create {
         lc_sql::next_seq(conn, "transaksikeuangan_sequence").await?
     } else {
@@ -949,6 +1018,7 @@ impl Repository for PostgresRepo {
     fn remove_user<'a>(&'a self, email: &'a str, id: i64) -> BoxFut<'a, bool> {
         Box::pin(async move {
             let mut tx = self.pool.begin().await?;
+            super::postgres_security::lock_admins(&mut tx).await?;
             super::postgres_security::require_function(&mut tx, email, "UserAccount", 4).await?;
             let Some(row) = sqlx::query("SELECT email,ident_master,ident_revisionstate,
                 revision_effective_from IS NULL AND revision_effective_to IS NULL
@@ -989,7 +1059,9 @@ impl Repository for PostgresRepo {
     fn update_user_model<'a>(&'a self,req:UsersRequest)->BoxFut<'a,Value> {
         Box::pin(async move {
             let mut tx=self.pool.begin().await?;
+            super::postgres_security::lock_admins(&mut tx).await?;
             let raw=save_user(&mut tx,req,false).await?;
+            super::postgres_security::ensure_admin_remains(&mut tx).await?;
             let model=super::postgres_security::assemble_user(&mut tx,raw).await?;
             tx.commit().await?; Ok(model)
         })
@@ -1081,10 +1153,16 @@ impl Repository for PostgresRepo {
         })
     }
     fn change_password<'a>(&'a self, id: i64, new_password: &'a str) -> BoxFut<'a, Value> {
+        self.change_password_as(id, new_password, None)
+    }
+    fn change_password_as<'a>(&'a self, id: i64, new_password: &'a str, actor: Option<i64>) -> BoxFut<'a, Value> {
         Box::pin(async move {
+            // Hash before taking a connection and row lock: Argon2 work is queued.
+            let encoded = super::password::encode(new_password).await?;
             let mut tx = self.pool.begin().await?;
             lc_sql::lock_master(&mut tx, "USERS", id).await?;
-            let lc = load_lifecycle(&mut tx, "USERS", id).await?;
+            let mut lc = load_lifecycle(&mut tx, "USERS", id).await?;
+            if actor.is_some() { lc.last_update_user_ident = actor; }
             if lc.ident_master.is_some() || lc.revision_state.as_ref().map(|v|v.0)==Some(6) {
                 return Err(Rejected::Missing.into());
             }
@@ -1092,7 +1170,6 @@ impl Repository for PostgresRepo {
             let creates_revision = lc.ident_master.is_none()
                 && !(lc.activation_type.as_ref().map(|v| v.0) == Some(5)
                     && lc_sql::has_future(&mut tx, "USERS", id).await?);
-            let encoded = super::password::encode(new_password).await?;
             for (key, value) in &mut fields {
                 match *key {
                     "PWD" => *value = Some(encoded.clone()),
@@ -1295,5 +1372,23 @@ impl Repository for PostgresRepo {
                 })
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_fallback_is_reported_and_can_be_refused() {
+        let options = |mode: &str| PgConnectOptions::from_str(&format!("postgres://user@db.example.test/app{mode}")).unwrap();
+        for mode in ["?sslmode=disable", "?sslmode=allow", "?sslmode=prefer"] {
+            assert!(!check_tls(&options(mode), None).unwrap(), "{mode}");
+            assert!(check_tls(&options(mode), Some("true")).is_err(), "{mode}");
+        }
+        for mode in ["?sslmode=require", "?sslmode=verify-ca", "?sslmode=verify-full"] {
+            assert!(check_tls(&options(mode), Some("true")).unwrap(), "{mode}");
+        }
+        assert!(check_tls(&options("?sslmode=require"), Some("yes")).is_err());
     }
 }

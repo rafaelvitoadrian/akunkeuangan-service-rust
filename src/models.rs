@@ -225,6 +225,9 @@ pub struct ChangePasswordRequest {
     #[serde(rename = "newPassword")]
     #[serde(default, deserialize_with = "js::optional_string")]
     pub new_password: Option<String>,
+    #[serde(rename = "currentPassword")]
+    #[serde(default, deserialize_with = "js::optional_string", skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<String>,
 }
 
 /// model/akunkeuangan/AkunKeuangan.java — POST/PUT /api/v1/akunkeuangan

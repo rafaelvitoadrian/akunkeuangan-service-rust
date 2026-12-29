@@ -1,0 +1,13 @@
+diff --git a/docs/OPEN-SOURCE-RELEASE.md b/docs/OPEN-SOURCE-RELEASE.md
+index 2de0d4d..05f02b0 100644
+--- a/docs/OPEN-SOURCE-RELEASE.md
++++ b/docs/OPEN-SOURCE-RELEASE.md
+@@ -19,6 +19,8 @@ source, migrations, tests, sanitized required fixtures, CI, Dockerfiles,
+ Compose files and public documentation. It excludes .env files, operational
+ docs, graph exports, logs, backup/import scripts, database dumps, target and
+ Git history. A SHA256SUMS manifest records snapshot file hashes.
++It describes the v1.0.0 snapshot only: later commits do not update it, so
++`sha256sum -c` fails on a current checkout. Regenerate it for each release.
+ 
+ ## Before public publication
+ 

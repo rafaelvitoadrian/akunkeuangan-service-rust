@@ -1,0 +1,39 @@
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..9e8611e 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -1005,6 +1005,34 @@ async fn individual_permission_profiles_are_owned_cloned_and_rolled_back_atomica
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn login_does_the_same_work_for_unknown_inactive_and_legacy_accounts() {
++    let db = TestDb::new().await;
++    let pool = db.pool().await;
++    let repo = db.repo().await;
++    repo.bootstrap_user("active@example.test", "initial-password").await.unwrap();
++    let salt = auth::new_password_salt();
++    sqlx::query("INSERT INTO users(id,email,pwd,salt,ident_activationtype,ident_revisionstate) VALUES
++        (900001,'legacy@example.test',$1,$2,1,1),(900002,'inactive@example.test',$1,$2,5,1)")
++        .bind(auth::hash_password_sha256(&salt, "initial-password")).bind(&salt).execute(&pool).await.unwrap();
++    let mut fastest = Vec::new();
++    for email in ["active@example.test", "missing@example.test", "inactive@example.test", "legacy@example.test"] {
++        let mut best = std::time::Duration::MAX;
++        for _ in 0..5 {
++            let start = std::time::Instant::now();
++            assert!(repo.login_session(email, "wrong-password", true).await.unwrap().is_none());
++            best = best.min(start.elapsed());
++        }
++        fastest.push(best);
++    }
++    // Without a dummy verification the difference is about a hundredfold.
++    assert!(fastest.iter().all(|t| *t * 3 > fastest[0]), "{fastest:?}");
++    pool.close().await;
++    drop(repo);
++    db.finish().await;
++}
++
+ #[tokio::test]
+ #[ignore = "requires TEST_DATABASE_URL"]
+ async fn security_upgrade_migrates_imported_credentials_and_requires_explicit_admin_grant() {

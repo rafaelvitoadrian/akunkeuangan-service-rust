@@ -32,10 +32,12 @@ services:
       SERVER_PORT: "9091"
       APP_UTC_OFFSET_MINUTES: ${APP_UTC_OFFSET_MINUTES:-420}
       RUST_LOG: ${RUST_LOG:-info}
+      REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
       APP_LOG_FILE: ""
     ports:
-      - "${HOST_PORT:-9091}:9091"
+      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
     init: true
     read_only: true
     tmpfs:

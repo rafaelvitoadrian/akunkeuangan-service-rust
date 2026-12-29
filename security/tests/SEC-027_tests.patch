@@ -1,0 +1,60 @@
+diff --git a/tests/contract.rs b/tests/contract.rs
+index c6f406e..136d048 100644
+--- a/tests/contract.rs
++++ b/tests/contract.rs
+@@ -457,6 +457,55 @@ fn request_property_names_match_java_dtos() {
+     assert_eq!(user.lifecycle_entity.unwrap()["identMaster"], 1);
+ }
+ 
++/// Collect log lines written on this thread while the guard is alive. The second
++/// dispatcher stops tracing from caching "disabled" for events that parallel tests
++/// reach first on threads without a subscriber.
++fn capture_logs() -> (Arc<std::sync::Mutex<Vec<u8>>>, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
++    #[derive(Clone)]
++    struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
++    impl std::io::Write for Buffer {
++        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++            self.0.lock().unwrap().extend_from_slice(bytes);
++            Ok(bytes.len())
++        }
++        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
++    }
++    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
++    let writer = Buffer(lines.clone());
++    let guard = tracing::subscriber::set_default(tracing_subscriber::fmt()
++        .with_ansi(false).with_writer(move || writer.clone()).finish());
++    let second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
++    (lines, (guard, second))
++}
++
++#[tokio::test]
++async fn security_events_carry_database_ids_but_no_personal_data() {
++    // A separate user, because all tests share one login window per email.
++    let email = "audited@example.test";
++    let mem = db::memory::MemoryRepo::new();
++    mem.seed_user(1, email, TEST_PASSWORD, None);
++    let key = auth::SecurityKey::new(true);
++    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
++    let token = auth::generate_token(email, "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
++    let (lines, _guard) = capture_logs();
++    let take = || String::from_utf8(std::mem::take(&mut *lines.lock().unwrap())).unwrap();
++    h.post_form("/api/v1/user/loginv2?email=audited%40example.test&password=wrong").await;
++    let failed = take();
++    assert!(failed.contains("target_id=1") && failed.contains("invalid credentials"), "{failed}");
++    h.post_form("/api/v1/user/loginv2?email=missing%40example.test&password=wrong").await;
++    let unknown = take();
++    assert!(!unknown.contains("target_id="), "{unknown}");
++    h.send(Request::builder().method("POST").uri("/api/v2/user/change-password")
++        .header(header::AUTHORIZATION, format!("Bearer {token}"))
++        .header(header::CONTENT_TYPE, "application/json")
++        .body(Body::from(r#"{"identUser":1,"newPassword":"replacement-password"}"#)).unwrap()).await;
++    let changed = take();
++    assert!(changed.contains("actor_id=1") && changed.contains("target_id=1"), "{changed}");
++    for text in [failed, unknown, changed] {
++        assert!(!text.contains("example.test") && !text.contains("wrong") && !text.contains("replacement-password"), "{text}");
++    }
++}
++
+ #[tokio::test]
+ async fn login_accepts_servlet_form_parameters() {
+     let h = Harness::new();

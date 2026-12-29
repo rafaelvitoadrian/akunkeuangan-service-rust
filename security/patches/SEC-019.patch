@@ -1,0 +1,51 @@
+diff --git a/src/db/postgres_impl.rs b/src/db/postgres_impl.rs
+index a88f0c3..900c406 100644
+--- a/src/db/postgres_impl.rs
++++ b/src/db/postgres_impl.rs
+@@ -104,6 +104,7 @@ impl PostgresRepo {
+                 if repo.bootstrap_user(email, password).await? {
+                     tracing::info!("PostgreSQL bootstrap user created");
+                 }
++                tracing::warn!("POSTGRES_BOOTSTRAP_USER is set; remove it after the first login");
+             }
+         }
+         if let Ok(email)=std::env::var("POSTGRES_BOOTSTRAP_ADMIN_EMAIL") {
+@@ -186,7 +187,8 @@ impl PostgresRepo {
+             .execute(&mut *tx)
+             .await?;
+         let exists: bool = sqlx::query_scalar(
+-            "SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1 AND IDENT_MASTER IS NULL)",
++            // Revisions count too: a renamed first admin must not be created again.
++            "SELECT EXISTS(SELECT 1 FROM USERS WHERE EMAIL=$1)",
+         )
+         .bind(email)
+         .fetch_one(&mut *tx)
+diff --git a/tests/postgres_repository.rs b/tests/postgres_repository.rs
+index d05e8e0..22ca799 100644
+--- a/tests/postgres_repository.rs
++++ b/tests/postgres_repository.rs
+@@ -163,6 +163,24 @@ async fn failed_schema_migration_rolls_back_without_replacing_existing_tables()
+     db.finish().await;
+ }
+ 
++#[tokio::test]
++#[ignore = "requires TEST_DATABASE_URL"]
++async fn a_renamed_first_administrator_is_not_bootstrapped_again() {
++    let db = TestDb::new().await;
++    let repo = db.repo().await;
++    assert!(repo.bootstrap_user("first@example.test", "initial-password").await.unwrap());
++    let id = repo.resolve_actor_ident("first@example.test").await.unwrap().unwrap();
++    let request: UsersRequest = serde_json::from_value(json!({"name":"Admin","email":"renamed@example.test","username":"renamed","password":"replacement-password",
++        "lifecycleEntity":{"identEntity":id,"activationType":{"identActivationType":1}}})).unwrap();
++    repo.update_user(request).await.unwrap();
++    assert!(!repo.bootstrap_user("first@example.test", "initial-password").await.unwrap());
++    assert!(!repo.authenticate_user_v2("first@example.test", "initial-password").await.unwrap());
++    // An operator can still add an administrator under a new address.
++    assert!(repo.bootstrap_user("recovery@example.test", "initial-password").await.unwrap());
++    drop(repo);
++    db.finish().await;
++}
++
+ fn account(name: &str, owner: i64, id: i64, activation: i64) -> AkunKeuanganRequest {
+     AkunKeuanganRequest {
+         name: Some(name.into()),
