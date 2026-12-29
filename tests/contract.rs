@@ -351,6 +351,84 @@ async fn category_lists_non_numeric_idAkun_400() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// Without the new parameters the body must stay exactly what clients know today.
+#[tokio::test]
+async fn list_parameters_are_optional_and_unknown_ones_stay_ignored() {
+    let h = Harness::new();
+    for (path, extra) in [
+        ("/api/v1/akunkeuangan?", "utm=1"),
+        ("/api/v2/user?", "jenis=9"),
+        ("/api/v1/category/lists?idAkun=1", "&search="),
+        ("/api/v1/transaksikeuangan/lists?idAkun=1", "&foo=bar&page="),
+    ] {
+        let (status, _, plain) = h.get_auth(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let (status, _, other) = h.get_auth(&format!("{path}{extra}")).await;
+        assert_eq!(status, StatusCode::OK, "{path}{extra}");
+        assert_eq!(plain, other, "{path}{extra}");
+        assert!(!plain.contains("\"pagination\""), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_list_parameters_return_400_with_the_parameter_name() {
+    let h = Harness::new();
+    for (path, name) in [
+        ("/api/v1/transaksikeuangan/lists?idAkun=1&page=0", "page"),
+        ("/api/v1/transaksikeuangan/lists?idAkun=1&limit=1000", "limit"),
+        ("/api/v1/transaksikeuangan/lists?idAkun=1&jenis=1%20OR%201%3D1", "jenis"),
+        ("/api/v1/transaksikeuangan/lists?idAkun=1&date_from=kemarin", "date_from"),
+        ("/api/v1/transaksikeuangan/lists?idAkun=1&sort_by=id%3BDROP%20TABLE%20users", "sort_by"),
+        ("/api/v1/transaksikeuangan/report", "idAkun"),
+        ("/api/v1/transaksikeuangan/report?idAkun=1&date_to=0000-01-01", "date_to"),
+        ("/api/v1/transaksikeuangan/report?idAkun=1&jenis=masuk", "jenis"),
+        ("/api/v1/category/lists?idAkun=1&category_type=x", "category_type"),
+        ("/api/v1/akunkeuangan?sort_order=up", "sort_order"),
+        ("/api/v2/user?limit=x", "limit"),
+    ] {
+        let (status, _, body) = h.get_auth(path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        let body = json(&body);
+        assert_eq!(body["status"], 400);
+        assert_eq!(body["error"], "Bad Request");
+        assert_eq!(body["path"], path.split('?').next().unwrap());
+        assert!(body["message"].as_str().unwrap().starts_with(name), "{body}");
+    }
+    // Authentication still comes first.
+    let (status, _, _) = h.get("/api/v2/user?limit=x").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn lists_filter_and_paginate_next_to_the_existing_fields() {
+    let h = Harness::new();
+    let (_, _, body) = h.get_auth("/api/v1/akunkeuangan?search=TABUNG&page=1").await;
+    let body = json(&body);
+    assert_eq!(body["data"][0]["name"], "Tabungan");
+    assert_eq!(body["pagination"], serde_json::json!({"page": 1, "limit": 25, "total": 1, "total_pages": 1}));
+    assert_eq!(body["summary"], serde_json::json!({"saldo": 0}));
+    let (_, _, body) = h.get_auth("/api/v1/akunkeuangan?search=lain").await;
+    assert_eq!(body, r#"{"data":[]}"#);
+
+    // The user list is a bare array; it only gets an envelope with page/limit.
+    let (_, _, body) = h.get_auth("/api/v2/user?search=admin%40example").await;
+    assert_eq!(json(&body).as_array().unwrap().len(), 1);
+    let (_, _, body) = h.get_auth("/api/v2/user?search=nobody&limit=5").await;
+    assert_eq!(json(&body), serde_json::json!({"data": [], "pagination": {"page": 1, "limit": 5, "total": 0, "total_pages": 0}}));
+
+    for (name, kind) in [("Gaji", 1), ("Makan", 2), ("Bensin", 2)] {
+        let (status, _) = h.post_json_auth("/api/v1/category",
+            &format!(r#"{{"category_name":"{name}","category_type":{kind},"akunKeuangan":{{"id":1}}}}"#)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (_, _, body) = h.get_auth("/api/v1/category/lists?idAkun=1&category_type=2&sort_by=category_name&limit=1").await;
+    let body = json(&body);
+    assert_eq!(body["IdAkun"], 1);
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["category_name"], "Bensin");
+    assert_eq!(body["pagination"]["total"], 2);
+}
+
 /// Current Java UserController assembles Users DTOs, including nested lifecycle.
 #[tokio::test]
 async fn user_response_uses_current_dto_and_retains_credential_fields() {

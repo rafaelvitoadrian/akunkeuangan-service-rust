@@ -4,13 +4,16 @@ use super::json_shape::{self, Lifecycle};
 use super::postgres_lifecycle::{self as lc_sql, Fields};
 use super::Repository;
 use super::finance::{Change, Rejected};
+use super::list_query::{self, ListQuery};
 #[path = "postgres_finance.rs"]
 mod finance;
+#[path = "postgres_report.rs"]
+mod report;
 use crate::models::*;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode};
-use sqlx::{ConnectOptions, PgConnection, PgPool, Row};
+use sqlx::{ConnectOptions, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, str::FromStr, time::Duration};
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -291,8 +294,16 @@ const USER_COLS: &str = concat!(
     ",",
     utc_ts!("UPDATEDDATE", "YYYY-MM-DD HH24:MI:SS")
 );
+/// The stored SALDO only covers transactions settled by the legacy engine, which
+/// does not run here. Active transactions it never settled are added on read, so
+/// the balance always agrees with the transaction list. Query without an alias.
 const AKUN_COLS: &str = concat!(
-    "ID,NAME,DESCRIPTION,ID_USER,SALDO::text,ACCOUNT_NUMBER,",
+    "ID,NAME,DESCRIPTION,ID_USER,",
+    "(SELECT COALESCE(AKUNKEUANGAN.SALDO+SUM(v.amount),AKUNKEUANGAN.SALDO,SUM(v.amount)) FROM (\
+        SELECT CASE tk.JENIS WHEN 1 THEN tk.NOMINAL WHEN 2 THEN -tk.NOMINAL END AS amount FROM TRANSAKSIKEUANGAN tk \
+        WHERE tk.ID_AKUNTRANSAKSI=AKUNKEUANGAN.ID AND tk.archived_at IS NULL AND NOT EXISTS(\
+            SELECT 1 FROM CSV_SETTLEMENTINSTRUCTION_AKUNKEUANGAN s WHERE s.INSTRUCTIONREFERENCE=tk.INTERNALREFERENCE)) v)::text,",
+    "ACCOUNT_NUMBER,",
     utc_ts!("CREATEDDATE", "YYYY-MM-DD HH24:MI:SS"),
     ",",
     utc_ts!("UPDATEDDATE", "YYYY-MM-DD HH24:MI:SS")
@@ -485,6 +496,76 @@ async fn load_transaction_list(conn: &mut PgConnection, account: i64, email: &st
     let rows = sqlx::query(&format!("SELECT {TK_COLS},CATEGORY_ID FROM TRANSAKSIKEUANGAN tk WHERE tk.archived_at IS NULL AND tk.ID_AKUNTRANSAKSI=$1 \
         AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND u.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND ak.IDENT_MASTER IS NULL AND ak.ID=$1 AND u.EMAIL=$2) ORDER BY tk.TRANSAKSI_DATE DESC"))
         .bind(account).bind(email).fetch_all(&mut *conn).await?;
+    with_categories(conn, rows, email).await
+}
+
+/// Filtered counterpart of `load_transaction_list`. SQL text comes only from
+/// constants; every request value is a bind parameter.
+async fn query_transaction_list(conn: &mut PgConnection, account: i64, email: &str, query: &ListQuery)
+    -> Result<(TransactionList, serde_json::Map<String, Value>)> {
+    let mut extra = serde_json::Map::new();
+    if query.page.is_some() {
+        let mut sql = QueryBuilder::new("SELECT COUNT(*),COALESCE(SUM(tk.nominal) FILTER (WHERE tk.jenis=1),0)::text,\
+            COALESCE(SUM(tk.nominal) FILTER (WHERE tk.jenis=2),0)::text");
+        push_transaction_filter(&mut sql, account, email, query);
+        let row = sql.build().fetch_one(&mut *conn).await?;
+        if let Some(pagination) = query.pagination(row.try_get(0)?) {
+            extra.insert("pagination".into(), pagination);
+        }
+        extra.insert("summary".into(), list_query::summary(row.try_get(1)?, row.try_get(2)?));
+    }
+    let mut sql = QueryBuilder::new(format!("SELECT {TK_COLS},CATEGORY_ID"));
+    push_transaction_filter(&mut sql, account, email, query);
+    let column = match query.sort_by {
+        "nominal" => "tk.nominal",
+        "name" => "LOWER(tk.name)",
+        _ => "tk.transaksi_date",
+    };
+    let direction = if query.descending { "DESC" } else { "ASC" };
+    // The ID keeps rows with equal values from moving between pages.
+    sql.push(format!(" ORDER BY {column} {direction} NULLS LAST,tk.id {direction}"));
+    if let Some((limit, offset)) = query.offset() {
+        sql.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
+    }
+    let rows = sql.build().fetch_all(&mut *conn).await?;
+    Ok((with_categories(conn, rows, email).await?, extra))
+}
+
+const OWNED: &str = "u.ident_master IS NULL AND ak.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND u.email=";
+
+fn push_transaction_filter<'a>(sql: &mut QueryBuilder<'a, Postgres>, account: i64, email: &'a str, query: &'a ListQuery) {
+    sql.push(" FROM transaksikeuangan tk WHERE tk.archived_at IS NULL AND tk.id_akuntransaksi=").push_bind(account)
+        .push(" AND EXISTS(SELECT 1 FROM akunkeuangan ak JOIN users u ON u.id=ak.id_user WHERE ak.id=").push_bind(account)
+        .push(" AND ").push(OWNED).push_bind(email).push(")");
+    if let Some(direction) = query.direction {
+        sql.push(" AND tk.jenis=").push_bind(direction);
+    }
+    if let Some(category) = query.category_id {
+        sql.push(" AND tk.category_id=").push_bind(category);
+    }
+    // Days refer to transactionDate as returned (see utc_ts!). Converting the
+    // bound instead of the column keeps the account/date index usable.
+    if let Some(from) = &query.date_from {
+        sql.push(" AND tk.transaksi_date>=((").push_bind(from)
+            .push("::text::timestamp AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')");
+    }
+    if let Some(to) = &query.date_to {
+        sql.push(" AND tk.transaksi_date<(((").push_bind(to)
+            .push("::text::timestamp+INTERVAL '1 day') AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Jakarta')");
+    }
+    if let Some(search) = &query.search {
+        // strpos, unlike LIKE, gives % and _ no special meaning.
+        sql.push(" AND (");
+        for column in ["tk.name", "tk.description", "tk.internalreference", "tk.externalreference", "tk.nominal::text"] {
+            sql.push("strpos(LOWER(").push(column).push("),LOWER(").push_bind(search).push("))>0 OR ");
+        }
+        sql.push("tk.category_id IN (SELECT c.id FROM category c JOIN akunkeuangan ak ON ak.id=c.id_akuntransaksi \
+            JOIN users u ON u.id=ak.id_user WHERE c.archived_at IS NULL AND ").push(OWNED).push_bind(email)
+            .push(" AND strpos(LOWER(c.category_name),LOWER(").push_bind(search).push("))>0))");
+    }
+}
+
+async fn with_categories(conn: &mut PgConnection, rows: Vec<PgRow>, email: &str) -> Result<TransactionList> {
     let mut category_ids = HashSet::new();
     for row in &rows {
         if let Some(id) = row.try_get::<Option<i64>, _>(11)? { category_ids.insert(id); }
@@ -522,7 +603,8 @@ impl TransactionList {
         }).collect()
     }
 
-    fn into_json_bytes(self, account: i64) -> Result<Vec<u8>> {
+    /// `extra` members follow the two legacy ones; it is empty for legacy requests.
+    fn into_json_bytes(self, account: i64, extra: serde_json::Map<String, Value>) -> Result<Vec<u8>> {
         // Repeated nested relations are encoded once. Keep only one transaction
         // Value at a time rather than a 100k-element, deeply cloned JSON tree.
         let categories: HashMap<i64, Vec<u8>> = self.categories.into_iter()
@@ -550,6 +632,12 @@ impl TransactionList {
         }
         output.extend_from_slice(b"],\"IdAkun\":");
         serde_json::to_writer(&mut output, &account)?;
+        for (key, value) in &extra {
+            output.push(b',');
+            serde_json::to_writer(&mut output, key)?;
+            output.push(b':');
+            serde_json::to_writer(&mut output, value)?;
+        }
         output.push(b'}');
         Ok(output)
     }
@@ -1205,8 +1293,8 @@ impl Repository for PostgresRepo {
     }
     fn fetch_akun_keuangan_by_email<'a>(&'a self, email: &'a str) -> BoxFut<'a, Vec<Value>> {
         Box::pin(async move {
-            sqlx::query(&format!("SELECT {AKUN_COLS},{LC_COLS} FROM AKUNKEUANGAN ak WHERE ak.ID_USER IN \
-                (SELECT u.ID FROM USERS u WHERE u.EMAIL=$1 AND u.ident_master IS NULL) AND ak.IDENT_MASTER IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 ORDER BY ak.ID"))
+            sqlx::query(&format!("SELECT {AKUN_COLS},{LC_COLS} FROM AKUNKEUANGAN WHERE ID_USER IN \
+                (SELECT u.ID FROM USERS u WHERE u.EMAIL=$1 AND u.ident_master IS NULL) AND IDENT_MASTER IS NULL AND ident_revisionstate IS DISTINCT FROM 6 ORDER BY ID"))
                 .bind(email).fetch_all(&self.pool).await?.iter().map(|row| akun_from_row(row,true)).collect()
         })
     }
@@ -1299,7 +1387,24 @@ impl Repository for PostgresRepo {
             let mut conn = self.pool.acquire().await?;
             let list = load_transaction_list(&mut conn, id_akun, email).await?;
             drop(conn); // CPU encoding must not hold a DB connection.
-            tokio::task::spawn_blocking(move || list.into_json_bytes(id_akun)).await?
+            tokio::task::spawn_blocking(move || list.into_json_bytes(id_akun, Default::default())).await?
+        })
+    }
+    fn query_transaksi_list_json<'a>(&'a self, id_akun: i64, email: &'a str, query: &'a ListQuery) -> BoxFut<'a, Vec<u8>> {
+        Box::pin(async move {
+            let mut conn = self.pool.acquire().await?;
+            let (list, extra) = query_transaction_list(&mut conn, id_akun, email, query).await?;
+            drop(conn);
+            tokio::task::spawn_blocking(move || list.into_json_bytes(id_akun, extra)).await?
+        })
+    }
+    fn transaction_report<'a>(&'a self, id_akun: i64, email: &'a str, query: &'a ListQuery) -> BoxFut<'a, Value> {
+        Box::pin(async move {
+            // One snapshot, so totals, categories and chart points agree.
+            let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+            let value = report::load(&mut tx, id_akun, email, query).await?;
+            tx.commit().await?;
+            Ok(value)
         })
     }
     fn fetch_transaksi_detail<'a>(

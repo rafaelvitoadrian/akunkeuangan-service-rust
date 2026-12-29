@@ -60,6 +60,19 @@ pub fn whitelabel_error(status: StatusCode, path: &str) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
+/// 400 for the list parameters added on top of the legacy contract: the usual
+/// Whitelabel body plus a `message` that names the invalid parameter.
+pub fn invalid_parameter(path: &str, message: &str) -> Response {
+    let body = json!({
+        "timestamp": jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3f").to_string() + "+00:00",
+        "status": 400,
+        "error": "Bad Request",
+        "message": message,
+        "path": path,
+    });
+    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
+}
+
 /// SecurityController `/login` (v1): userService.authenticateUser() == false
 /// → 401 `{"error": "Invalid username or password"}`
 pub fn login_invalid_credentials() -> Response {

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Optional `search`, direction, category and date filters, `sort_by`/`sort_order`
+  and `page`/`limit` on the transaction, category, account and user lists.
+  Requests without them keep the previous response. See docs/LIST-QUERY.md.
+- Behavior change: account `saldo` now includes active transactions that the
+  legacy settlement engine never settled. It stayed 0 for new accounts before.
+- `GET /api/v1/transaksikeuangan/report` returns totals per category, chart
+  points and three-month averages.
+
 ## 1.0.1 - Unreleased
 
 Security release. Replace every 1.0.0 deployment.
