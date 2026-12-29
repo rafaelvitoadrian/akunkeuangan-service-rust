@@ -38,8 +38,12 @@ pub fn failure(error: anyhow::Error, path: &str) -> Response {
         if db.is_unique_violation() || db.is_foreign_key_violation() {
             return errors::whitelabel_error(StatusCode::CONFLICT, path);
         }
+        // Class 22 is a data exception: the client sent a value the column cannot hold.
+        if db.code().is_some_and(|code| code.starts_with("22")) {
+            return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+        }
     }
-    tracing::error!("security operation failed");
+    errors::log_failure(&error);
     errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, path)
 }
 async fn read(state: Arc<AppState>, actor: AuthUser, query: SecurityQuery, path: &str) -> Response {
@@ -119,9 +123,20 @@ pub async fn write(
         Ok(c) => c,
         Err(_) => return errors::whitelabel_error(StatusCode::BAD_REQUEST, uri.0.path()),
     };
+    let target = match &command {
+        SecurityWrite::CreateRole(_) | SecurityWrite::CreateProfile(_) => None,
+        SecurityWrite::UpdateRole(r) | SecurityWrite::DeleteRole(r) => Some(r.ident_user_role),
+        SecurityWrite::UpdateProfile(p) | SecurityWrite::DeactivateProfile(p) => Some(p.ident_permission_profile),
+    };
+    super::request_log::record_id("target_id", target);
+    let created = target.is_none();
     match state.repo.security_write(command, &actor.0).await {
         Ok(serde_json::Value::Null) => errors::empty_body(StatusCode::OK),
-        Ok(value) => Json(value).into_response(),
+        Ok(value) => {
+            // Updates already recorded their target above.
+            if created { super::request_log::record_id("target_id", value["ident"].as_i64()); }
+            Json(value).into_response()
+        }
         Err(error) => failure(error, uri.0.path()),
     }
 }

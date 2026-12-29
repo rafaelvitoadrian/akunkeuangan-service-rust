@@ -422,6 +422,25 @@ async fn missing_details_and_invalid_ids_match_spring_errors() {
 }
 
 #[tokio::test]
+async fn new_passwords_need_twelve_characters_but_login_accepts_existing_ones() {
+    let h = Harness::new();
+    let user = |password: &str| format!(r#"{{"email":"new@example.test","name":"New","username":"new","password":"{password}","lifecycleEntity":{{"identActivationType":1}}}}"#);
+    for (path, body, expected) in [
+        ("/api/v2/user/change-password", r#"{"identUser":1,"newPassword":"elevenchars"}"#.to_string(), StatusCode::BAD_REQUEST),
+        ("/api/v2/user", user("elevenchars"), StatusCode::BAD_REQUEST),
+        ("/api/v2/user", user("twelve chars"), StatusCode::OK),
+        // The fixture password has eight characters and still works for login.
+        ("/api/v2/user/change-password", r#"{"identUser":1,"newPassword":"twelve chars"}"#.to_string(), StatusCode::OK),
+    ] {
+        let (status, _, _) = h.send(Request::builder().method("POST").uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {}", h.token()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body)).unwrap()).await;
+        assert_eq!(status, expected, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn json_endpoints_reject_unsupported_media_before_parsing() {
     let h = Harness::new();
     for path in ["/api/v2/user", "/api/v2/user/change-password", "/api/v1/akunkeuangan",
@@ -433,6 +452,31 @@ async fn json_endpoints_reject_unsupported_media_before_parsing() {
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}");
         assert_eq!(json(&body)["error"], "Unsupported Media Type");
     }
+}
+
+#[tokio::test]
+async fn change_password_verifies_the_current_password_when_it_is_sent() {
+    // A separate user, because all tests share one login window per email.
+    let email = "current@example.test";
+    let mem = db::memory::MemoryRepo::new();
+    mem.seed_user(1, email, TEST_PASSWORD, None);
+    let key = auth::SecurityKey::new(true);
+    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
+    let token = auth::generate_token(email, "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
+    let change = |body: String| h.send(Request::builder().method("POST")
+        .uri("/api/v2/user/change-password")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body)).unwrap());
+    for wrong in ["", "wrong"] {
+        let body = format!(r#"{{"identUser":1,"newPassword":"replacement-password","currentPassword":"{wrong}"}}"#);
+        assert_eq!(change(body).await.0, StatusCode::BAD_REQUEST);
+    }
+    let (status, _, _) = h.post_form("/api/v1/user/loginv2?email=current%40example.test&password=password").await;
+    assert_eq!(status, StatusCode::OK, "a rejected change must keep the password");
+    assert_eq!(change(r#"{"identUser":1,"newPassword":"replacement-password","currentPassword":"password"}"#.into()).await.0, StatusCode::OK);
+    // Existing clients do not send the field; REQUIRE_CURRENT_PASSWORD is off here.
+    assert_eq!(change(r#"{"identUser":1,"newPassword":"another-replacement"}"#.into()).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -455,6 +499,55 @@ fn request_property_names_match_java_dtos() {
     assert!(akun.lifecycle_entity.is_some());
     let user: UsersRequest = serde_json::from_str(r#"{"lifecycleEntity":{"identMaster":1}}"#).unwrap();
     assert_eq!(user.lifecycle_entity.unwrap()["identMaster"], 1);
+}
+
+/// Collect log lines written on this thread while the guard is alive. The second
+/// dispatcher stops tracing from caching "disabled" for events that parallel tests
+/// reach first on threads without a subscriber.
+fn capture_logs() -> (Arc<std::sync::Mutex<Vec<u8>>>, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
+    #[derive(Clone)]
+    struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Buffer(lines.clone());
+    let guard = tracing::subscriber::set_default(tracing_subscriber::fmt()
+        .with_ansi(false).with_writer(move || writer.clone()).finish());
+    let second = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+    (lines, (guard, second))
+}
+
+#[tokio::test]
+async fn security_events_carry_database_ids_but_no_personal_data() {
+    // A separate user, because all tests share one login window per email.
+    let email = "audited@example.test";
+    let mem = db::memory::MemoryRepo::new();
+    mem.seed_user(1, email, TEST_PASSWORD, None);
+    let key = auth::SecurityKey::new(true);
+    let h = Harness { app: router(Arc::new(AppState { repo: Arc::new(mem), security_key: key.clone() })), key };
+    let token = auth::generate_token(email, "http://localhost", "http://localhost", &h.key, jiff::Timestamp::now().as_second()).unwrap();
+    let (lines, _guard) = capture_logs();
+    let take = || String::from_utf8(std::mem::take(&mut *lines.lock().unwrap())).unwrap();
+    h.post_form("/api/v1/user/loginv2?email=audited%40example.test&password=wrong").await;
+    let failed = take();
+    assert!(failed.contains("target_id=1") && failed.contains("invalid credentials"), "{failed}");
+    h.post_form("/api/v1/user/loginv2?email=missing%40example.test&password=wrong").await;
+    let unknown = take();
+    assert!(!unknown.contains("target_id="), "{unknown}");
+    h.send(Request::builder().method("POST").uri("/api/v2/user/change-password")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"identUser":1,"newPassword":"replacement-password"}"#)).unwrap()).await;
+    let changed = take();
+    assert!(changed.contains("actor_id=1") && changed.contains("target_id=1"), "{changed}");
+    for text in [failed, unknown, changed] {
+        assert!(!text.contains("example.test") && !text.contains("wrong") && !text.contains("replacement-password"), "{text}");
+    }
 }
 
 #[tokio::test]

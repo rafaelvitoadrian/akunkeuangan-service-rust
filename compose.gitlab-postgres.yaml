@@ -10,7 +10,7 @@ services:
       SERVER_PORT: "9091"
       APP_LOG_FILE: ""
     ports:
-      - "${HOST_PORT:-9091}:9091"
+      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9091}:9091"
     restart: unless-stopped
     init: true
     read_only: true

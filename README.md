@@ -1,6 +1,6 @@
 # akunkeuangan-service-rust
 
-Version **1.0.0**, licensed under [MIT](LICENSE).
+Version **1.0.1**, licensed under [MIT](LICENSE).
 
 Public source: https://github.com/rafaelvitoadrian/akunkeuangan-service-rust.
 Validation: [release checks](docs/RELEASE-VALIDATION.md).
@@ -32,20 +32,20 @@ Copy-Item .env.opensource.example .env.opensource
 docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml up -d
 ```
 
-For pinned version **1.0.0**, use the same project name and database volume:
+Do not deploy version **1.0.0** or `compose.1.0.0.yaml`. It predates the
+ownership and permission checks added in 1.0.1. Replace running 1.0.0
+instances, then review accounts, roles and password changes made on them.
 
-```powershell
-docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.1.0.0.yaml up -d
-```
-
-Choose one file at a time. Do not run both stacks on port 9091. The database
+The database
 is local to the Compose network and is not exposed on the host. Data lives
 in a named volume; do not use `down -v` unless you intend to delete it.
-`latest` follows default-branch/release publication. `1.0.0` is a pinned tag
-whose immutability must be enforced in registry policy. Back up PostgreSQL
+`latest` follows default-branch/release publication. Version tags are pinned;
+their immutability must be enforced in registry policy. Back up PostgreSQL
 before upgrades; downgrading an image does not undo schema migrations.
 
 API: http://localhost:9091; readiness: http://localhost:9091/health/ready.
+Compose listens on 127.0.0.1 only, because the API itself has no TLS. To serve
+other hosts, use a TLS reverse proxy on this machine or set `HOST_BIND`.
 
 ```powershell
 docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml logs -f akunkeuangan-rs

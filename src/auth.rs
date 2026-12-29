@@ -8,14 +8,15 @@
 //!   * SHA-1 hex (kolom `password`) untuk login lama (authenticateUser)
 //!   * SHA-256(salt+password) hex (kolom PWD+salt) untuk loginv2 / update
 
-use hmac::Hmac;
 use rand::RngCore;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-// HS512 via jsonwebtoken crate (ring backend) — tidak perlu Hmac manual,
-// tapi Hmac/sha2 tetap dipakai untuk PasswordHelper SHA-256.
-type _HmacSha512 = Hmac<Sha256>;
+/// OWASP ASVS 4.0.3 V2.1.1. Applies to new passwords only, never to login.
+pub const MIN_PASSWORD_CHARS: usize = 12;
+pub fn password_too_short(password: &str) -> bool {
+    password.chars().count() < MIN_PASSWORD_CHARS
+}
 
 /// SecurityUtil.getSecurityKey() — random HS512 key per-boot, atau key statis test.
 #[derive(Clone)]
@@ -142,6 +143,13 @@ pub fn hash_password_sha256(salt: &str, password: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_password_length_counts_characters_not_bytes() {
+        assert!(password_too_short("elevenchars"));
+        assert!(!password_too_short("twelve chars"));
+        assert!(password_too_short("éééééééé"));
+    }
 
     #[test]
     fn sha1_matches_java() {

@@ -1,6 +1,6 @@
 [package]
 name = "akunkeuangan_service"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 description = "Rust financial API with PostgreSQL and legacy HTTP contract compatibility"
@@ -32,14 +32,12 @@ serde_json = { version = "1", features = ["preserve_order"] } # preserve_order: 
 
 # Desimal presisi untuk uang (BigDecimal Java) — JANGAN f64
 rust_decimal = { version = "1", features = ["serde-with-arbitrary-precision"] }
-rust_decimal_macros = "1"
 
 # Waktu — format tanggal eksplisit sesuai @JsonFormat di entity Java
 jiff = { version = "0.2", features = ["serde"] }
 
 # JWT HS512 — meniru io.jsonwebtoken (jjwt 0.9.0)
 jsonwebtoken = "9"
-hmac = "0.12"
 sha2 = "0.10"      # SHA-256 (PasswordHelper) & SHA-1 via sha1
 sha1 = "0.10"      # SHA-1 (PasswordHashUtil, login lama)
 hex = "0.4"
@@ -58,8 +56,6 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-once_cell = "1"
-base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
 thiserror = "2"

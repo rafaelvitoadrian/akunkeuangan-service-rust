@@ -27,6 +27,24 @@ pub(super) async fn require_function(
     Ok(())
 }
 
+/// Serialize changes that can remove administrator rights (same key as the grant).
+pub(super) async fn lock_admins(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(724891345013::bigint)").execute(conn).await?;
+    Ok(())
+}
+/// Call before commit, while holding `lock_admins`. Nobody could restore access otherwise.
+pub(super) async fn ensure_admin_remains(conn: &mut PgConnection) -> Result<()> {
+    let remains:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users u JOIN useraccountpermissionprofile up ON up.user_id=u.id
+        JOIN permissionprofile_userrole pr ON pr.profile_id=up.profile_id
+        JOIN permissionprofile pp ON pp.id=up.profile_id AND (pp.deactivation_date IS NULL OR pp.deactivation_date>(now() AT TIME ZONE 'Asia/Jakarta')::date)
+        JOIN userrole r ON r.id=pr.role_id AND r.activation_status='Active'
+        JOIN userrolefunction rf ON rf.role_id=pr.role_id JOIN security_function f ON f.id=rf.function_id
+        WHERE u.ident_master IS NULL AND u.ident_activationtype=1 AND u.ident_revisionstate=1 AND f.function_name='UserAccount' AND rf.accesslevel_id>=4)")
+        .fetch_one(conn).await?;
+    if !remains { return Err(super::finance::Rejected::Conflict.into()); }
+    Ok(())
+}
+
 async fn role(conn: &mut PgConnection, id: i64) -> Result<Value> {
     SecurityGraph::load(conn).await?.role(id)
 }
@@ -287,6 +305,7 @@ impl PostgresRepo {
         email: &str,
     ) -> Result<Value> {
         let mut tx = self.pool.begin().await?;
+        lock_admins(&mut tx).await?;
         require_function(&mut tx, email, "UserAccount", 4).await?;
         let actor = sqlx::query_scalar::<_, i64>(
             "SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1",
@@ -324,6 +343,7 @@ impl PostgresRepo {
                 profile(&mut tx, id).await?
             }
         };
+        ensure_admin_remains(&mut tx).await?;
         tx.commit().await?;
         Ok(result)
     }

@@ -22,6 +22,15 @@ impl Write for LogWriter {
     }
 }
 
+/// New log files are readable by the service user only. Existing files keep their mode.
+fn open_log(path: &std::path::Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 pub fn init() -> anyhow::Result<()> {
     let log_path = std::env::var("APP_LOG_FILE").ok().filter(|p| !p.is_empty());
     let file = if let Some(path) = &log_path {
@@ -29,8 +38,7 @@ pub fn init() -> anyhow::Result<()> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        Some(Arc::new(Mutex::new(std::fs::OpenOptions::new()
-            .create(true).append(true).open(path)?)))
+        Some(Arc::new(Mutex::new(open_log(path)?)))
     } else { None };
     let writer = LogWriter(file);
     tracing_subscriber::fmt().with_ansi(false)
@@ -39,4 +47,21 @@ pub fn init() -> anyhow::Result<()> {
         .with_writer(move || writer.clone()).init();
     if let Some(path) = log_path { tracing::info!(path, "file logging enabled"); }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn new_log_files_are_private_and_append_only() {
+        let path = std::env::temp_dir().join(format!("akun-log-{}", uuid::Uuid::new_v4()));
+        for line in ["a", "b"] {
+            std::io::Write::write_all(&mut super::open_log(&path).unwrap(), line.as_bytes()).unwrap();
+        }
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((mode, text.as_str()), (0o600, "ab"));
+    }
 }

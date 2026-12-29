@@ -5,7 +5,8 @@
 #   BASE=http://localhost:9090 EMAIL=demo@example.test PASSWORD=<your-password> ./scripts/record-golden.sh
 #   BASE=... EMAIL=demo@example.test PASSWORD=<your-password> LOGIN_PATH=/api/v1/user/login ./scripts/record-golden.sh
 #
-# Hanya membaca data milik user yang login (tidak menyentuh user lain).
+# Keluaran default .runtime/golden diabaikan Git, karena rekaman dapat berisi data
+# user nyata. Salin hanya fixture sintetis ke golden/ secara manual.
 
 set -uo pipefail
 
@@ -13,7 +14,8 @@ BASE="${BASE:-http://localhost:9090}"
 EMAIL="${EMAIL:?Set EMAIL to your test user}"
 PASSWORD="${PASSWORD:?Set PASSWORD explicitly}"
 LOGIN_PATH="${LOGIN_PATH:-/api/v1/user/loginv2}"
-OUT="$(cd "$(dirname "$0")/.." && pwd)/golden"
+OUT="${OUT:-$(cd "$(dirname "$0")/.." && pwd)/.runtime/golden}"
+umask 077
 mkdir -p "$OUT/json" "$OUT/headers"
 
 rec() {
@@ -25,10 +27,15 @@ rec() {
 }
 
 echo "== login =="
-TOKEN=$(curl -s -m 15 -X POST "$BASE$LOGIN_PATH?email=$EMAIL&password=$PASSWORD" \
+# Password lewat stdin: tidak muncul di URL, access log, atau daftar proses.
+TOKEN=$(printf '%s' "$PASSWORD" | curl -s -m 15 -X POST "$BASE$LOGIN_PATH" \
+    --data-urlencode "email=$EMAIL" --data-urlencode "password@-" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])') || exit 2
 [ -n "$TOKEN" ] || { echo "login gagal"; exit 2; }
-A=(-H "Authorization: Bearer $TOKEN")
+AUTH=$(mktemp)
+trap 'rm -f "$AUTH"' EXIT
+printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH"
+A=(-H "@$AUTH")
 echo "  token OK (${#TOKEN} char)"
 
 echo "== id data milik $EMAIL =="

@@ -19,6 +19,8 @@ source, migrations, tests, sanitized required fixtures, CI, Dockerfiles,
 Compose files and public documentation. It excludes .env files, operational
 docs, graph exports, logs, backup/import scripts, database dumps, target and
 Git history. A SHA256SUMS manifest records snapshot file hashes.
+It describes the v1.0.0 snapshot only: later commits do not update it, so
+`sha256sum -c` fails on a current checkout. Regenerate it for each release.
 
 ## Before public publication
 
@@ -72,9 +74,9 @@ path is the existing project path; replace it if publishing a new project.
 
 ```sh
 docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.latest.yaml up -d
-# Or pin 1.0.0 with the same project/volume:
-docker compose --project-name akunkeuangan --env-file .env.opensource -f compose.1.0.0.yaml up -d
 ```
+
+Do not deploy compose.1.0.0.yaml: image 1.0.0 lacks the ownership and permission checks.
 
 Existing local build/production files are retained separately:
 compose.yaml, compose.postgres.yaml, compose.postgres.external.yaml and
