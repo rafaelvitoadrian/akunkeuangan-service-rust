@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Optional `search`, direction, category and date filters, `sort_by`/`sort_order`
+  and `page`/`limit` on the transaction, category, account and user lists.
+  Requests without them keep the previous response. See docs/LIST-QUERY.md.
+
 ## 1.0.1 - Unreleased
 
 Security release. Replace every 1.0.0 deployment.

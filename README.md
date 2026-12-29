@@ -17,7 +17,9 @@ The service implements accounts, categories, transactions, users, roles and
 permission profiles; startup PostgreSQL schema migration; auth and validation;
 master/revision lifecycle behavior; request logs and readiness health checks.
 Large transaction lists batch related records and support negotiated gzip
-without changing JSON fields. JMS, settlement and audit writes are deferred.
+without changing JSON fields. Lists also accept optional filters, sorting and
+pagination: [docs/LIST-QUERY.md](docs/LIST-QUERY.md). JMS, settlement and audit
+writes are deferred.
 
 ## Run with Docker Compose
 

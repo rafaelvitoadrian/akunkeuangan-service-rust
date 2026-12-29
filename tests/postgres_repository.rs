@@ -341,6 +341,15 @@ async fn large_transaction_list_preserves_complete_legacy_response() {
     let mut decoded = Vec::new();
     flate2::read::GzDecoder::new(compressed.as_ref()).read_to_end(&mut decoded).unwrap();
     assert_eq!(decoded, bytes); // Same entire JSON, including field order/nulls.
+    for query in ["limit=25", "search=99999&limit=25", "date_from=2026-10-15&date_to=2026-10-15&limit=25", "limit=25&page=4000"] {
+        let params = query.split('&').map(|p| p.split_once('=').unwrap()).map(|(k, v)| (k.into(), v.into())).collect();
+        let parsed = akunkeuangan_service::db::list_query::ListQuery::parse(
+            akunkeuangan_service::db::list_query::List::Transactions, &params).unwrap().unwrap();
+        let start = std::time::Instant::now();
+        let page = repo.query_transaksi_list_json(account_id, "list@example.test", &parsed).await.unwrap();
+        println!("transaction_page rows={count} {query} bytes={} elapsed_ms={}", page.len(), start.elapsed().as_millis());
+        assert!(page.len() < 100_000, "a page must not carry the whole list");
+    }
     println!("transaction_http_gzip rows={count} wire_bytes={} elapsed_ms={}", compressed.len(), http_elapsed.as_millis());
     drop(decoded);
     drop(response);
@@ -691,6 +700,95 @@ async fn unusable_text_is_a_client_error() {
     assert_eq!(send(&app, "POST", "/api/v1/akunkeuangan", Some(&token), body, "application/json").await.0, StatusCode::BAD_REQUEST);
     drop(app);
     drop(repo);
+    db.finish().await;
+}
+
+/// SQL filters must select, order, count and total exactly what filtering the
+/// complete legacy response would, including dates shown in the response.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn transaction_queries_match_the_complete_list_and_stay_private() {
+    use akunkeuangan_service::db::list_query::{List, ListQuery};
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    let pool = db.pool().await;
+    let email = "query@example.test";
+    for user in [email, "stranger@example.test"] { repo.bootstrap_user(user, "isolated-secret").await.unwrap(); }
+    let owner = repo.resolve_actor_ident(email).await.unwrap().unwrap();
+    let account_id = repo.create_akun_keuangan(account("query", owner, 0, 1), email).await.unwrap()["id"].as_i64().unwrap();
+    sqlx::query("INSERT INTO category(id,category_name,category_type,id_akuntransaksi,createddate,archived_at) VALUES
+        (1,'Kuliner',2,$1,now(),NULL),(2,'Gaji',1,$1,now(),NULL),(3,'Arsip',2,$1,now(),now())").bind(account_id).execute(&pool).await.unwrap();
+    // Hourly rows cross midnight in both UTC and Jakarta time.
+    sqlx::query("INSERT INTO transaksikeuangan(id,name,description,id_akuntransaksi,category_id,jenis,nominal,transaksi_date,externalreference,archived_at)
+        SELECT n,CASE WHEN n%7=0 THEN NULL WHEN n%2=0 THEN 'Belanja 100%_'||n ELSE 'belanja '||n END,CASE WHEN n%5=0 THEN 'O''Brien [IFINBANK:'||n||']' END,$1,
+        CASE WHEN n%4=0 THEN NULL ELSE n%4 END,1+n%2,CASE WHEN n%11=0 THEN NULL ELSE n%9+0.10 END,
+        CASE WHEN n%13=0 THEN NULL ELSE TIMESTAMP '2026-10-30 00:00:00'+n*INTERVAL '1 hour' END,'EXT-'||n,CASE WHEN n=50 THEN now() END
+        FROM generate_series(1,120) n").bind(account_id).execute(&pool).await.unwrap();
+    let all = repo.fetch_transaksi_by_akun(account_id, email).await.unwrap();
+    assert_eq!(all.len(), 119);
+
+    for query in [
+        "page=1", "page=2&limit=50", "page=9&limit=50", "limit=4", "sort_order=asc", "sort_order=asc&page=2&limit=7",
+        "jenis=1", "jenis=2&limit=10", "category_id=1", "category_id=999&limit=3",
+        "date_from=2026-10-31&date_to=2026-10-31", "date_from=2026-11-01", "date_to=2026-10-30&limit=5",
+        "search=BELANJA", "search=100%25_", "search=o'brien", "search=%5BIFINBANK:5%5D", "search=kuliner&limit=5", "search=arsip",
+        "search=EXT-11", "search=3.1", "search='; DROP TABLE users;--",
+        "sort_by=nominal", "sort_by=nominal&sort_order=desc&page=2&limit=20", "sort_by=name&page=2", "sort_by=name&sort_order=desc",
+        "search=belanja&jenis=2&category_id=1&date_from=2026-10-30&date_to=2026-11-02&sort_by=nominal&page=1&limit=3",
+    ] {
+        let params = query.split('&').map(|pair| pair.split_once('=').unwrap())
+            .map(|(k, v)| (k.to_string(), v.replace("%25", "%").replace("%5B", "[").replace("%5D", "]"))).collect();
+        let parsed = ListQuery::parse(List::Transactions, &params).unwrap().unwrap();
+        let expected = parsed.apply(all.clone()).unwrap();
+        let actual: Value = serde_json::from_slice(&repo.query_transaksi_list_json(account_id, email, &parsed).await.unwrap()).unwrap();
+        let ids = |rows: &[Value]| rows.iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids(actual["data"].as_array().unwrap()), ids(&expected.rows), "{query}");
+        assert_eq!(actual["data"], json!(expected.rows), "{query}");
+        assert_eq!(actual.get("pagination"), expected.extra.get("pagination"), "{query}");
+        for side in ["income", "expense"] {
+            let amount = |v: Option<&Value>| v.map(|v| v[side].to_string().parse::<rust_decimal::Decimal>().unwrap());
+            assert_eq!(amount(actual.get("summary")), amount(expected.extra.get("summary")), "{query}");
+        }
+        let foreign: Value = serde_json::from_slice(&repo.query_transaksi_list_json(account_id, "stranger@example.test", &parsed).await.unwrap()).unwrap();
+        assert_eq!(foreign["data"], json!([]), "{query}");
+        if let Some(pagination) = foreign.get("pagination") {
+            assert_eq!(pagination["total"], 0);
+            assert_eq!(foreign["summary"], json!({"income": 0, "expense": 0}));
+        }
+    }
+
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let token = signed(&repo, email).await;
+    let get = |uri: String| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let response = app.oneshot(Request::builder().uri(uri).header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty()).unwrap()).await.unwrap();
+            (response.status(), response.into_body().collect().await.unwrap().to_bytes())
+        }
+    };
+    let list = format!("/api/v1/transaksikeuangan/lists?idAkun={account_id}");
+    let (status, body) = get(list.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, repo.fetch_transaksi_list_json(account_id, email).await.unwrap());
+    let (status, body) = get(format!("{list}&search=100%25_&limit=1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body.as_object().unwrap().keys().collect::<Vec<_>>(), ["data", "IdAkun", "pagination", "summary"]);
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    let (status, _) = get(format!("{list}&date_from=2026-13-01")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // User models keep their names at the top level and the ID in the lifecycle.
+    repo.grant_security_admin(email).await.unwrap();
+    let (status, body) = get("/api/v2/user?sort_by=id&sort_order=desc&limit=1".into()).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["data"][0]["email"], "stranger@example.test");
+    assert_eq!(body["pagination"]["total"], 2);
+    let (_, body) = get("/api/v2/user?search=QUERY%40".into()).await;
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap().as_array().unwrap().len(), 1);
+    pool.close().await;
     db.finish().await;
 }
 

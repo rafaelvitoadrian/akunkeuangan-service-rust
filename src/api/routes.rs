@@ -4,6 +4,7 @@
 use crate::api::errors;
 use crate::models::*;
 use crate::db::finance::Change;
+use crate::db::list_query::{List, ListQuery, Listing};
 use crate::AppState;
 use crate::api::auth_middleware::AuthUser;
 use axum::extract::{Extension, Path, Query, State};
@@ -162,12 +163,19 @@ pub async fn loginv2(
 // ---------------------------------------------------------------------------
 
 /// GET /api/v2/user → 200 Users[] (current Java model DTO).
-pub async fn user_get_all(State(state): State<S>,Extension(actor):Extension<AuthUser>) -> Response {
+/// With `page`/`limit`: {"data": Users[], "pagination": {...}}.
+pub async fn user_get_all(State(state): State<S>,Extension(actor):Extension<AuthUser>,
+    Query(params): Query<HashMap<String, String>>) -> Response {
     if let Err(error)=state.repo.require_function(&actor.0,"UserAccount",2).await {
         return super::security::failure(error,"/api/v2/user");
     }
-    match state.repo.fetch_all_user_models().await {
-        Ok(models) => Json(json!(models)).into_response(),
+    let query = match ListQuery::parse(List::Users, &params) {
+        Ok(query) => query,
+        Err(message) => return errors::invalid_parameter("/api/v2/user", &message),
+    };
+    match state.repo.fetch_all_user_models().await.and_then(|models| listing(query, models)) {
+        Ok(list) if list.extra.is_empty() => Json(json!(list.rows)).into_response(),
+        Ok(list) => envelope(json!({ "data": list.rows }), list.extra),
         Err(error) => {
             errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v2/user")
@@ -324,10 +332,15 @@ pub async fn user_delete(State(state): State<S>, Extension(actor): Extension<Aut
 // ---------------------------------------------------------------------------
 
 /// GET /api/v1/akunkeuangan → {"data": [AkunKeuanganPO...]} (filter by Principal email)
-pub async fn akun_get_all(State(state): State<S>, Extension(user): Extension<AuthUser>) -> Response {
+pub async fn akun_get_all(State(state): State<S>, Extension(user): Extension<AuthUser>,
+    Query(params): Query<HashMap<String, String>>) -> Response {
+    let query = match ListQuery::parse(List::Accounts, &params) {
+        Ok(query) => query,
+        Err(message) => return errors::invalid_parameter("/api/v1/akunkeuangan", &message),
+    };
     let email = user.0;
-    match state.repo.fetch_akun_keuangan_by_email(&email).await {
-        Ok(list) => (StatusCode::OK, Json(json!({ "data": list }))).into_response(),
+    match state.repo.fetch_akun_keuangan_by_email(&email).await.and_then(|rows| listing(query, rows)) {
+        Ok(list) => envelope(json!({ "data": list.rows }), list.extra),
         Err(e) => {
             super::security::failure(e, "/api/v1/akunkeuangan")
         },
@@ -415,9 +428,13 @@ pub async fn category_lists(
     let Ok(id_akun) = id_akun_raw.parse::<i64>() else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/category/lists");
     };
+    let query = match ListQuery::parse(List::Categories, &params) {
+        Ok(query) => query,
+        Err(message) => return errors::invalid_parameter("/api/v1/category/lists", &message),
+    };
     let email = user.0;
-    match state.repo.fetch_categories(id_akun, &email).await {
-        Ok(list) => (StatusCode::OK, Json(serde_json::json!({ "data": list, "IdAkun": id_akun }))).into_response(),
+    match state.repo.fetch_categories(id_akun, &email).await.and_then(|rows| listing(query, rows)) {
+        Ok(list) => envelope(json!({ "data": list.rows, "IdAkun": id_akun }), list.extra),
         Err(error) => {
             errors::log_failure(&error);
             errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, "/api/v1/category/lists")
@@ -482,8 +499,16 @@ pub async fn tk_lists(
     let Ok(id_akun) = id_akun_raw.parse::<i64>() else {
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/transaksikeuangan/lists");
     };
+    let query = match ListQuery::parse(List::Transactions, &params) {
+        Ok(query) => query,
+        Err(message) => return errors::invalid_parameter("/api/v1/transaksikeuangan/lists", &message),
+    };
     let email = user.0;
-    match state.repo.fetch_transaksi_list_json(id_akun, &email).await {
+    let result = match &query {
+        Some(query) => state.repo.query_transaksi_list_json(id_akun, &email, query).await,
+        None => state.repo.fetch_transaksi_list_json(id_akun, &email).await,
+    };
+    match result {
         Ok(bytes) => (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response(),
         Err(error) => {
             errors::log_failure(&error);
@@ -626,6 +651,19 @@ fn base_uri(headers: &HeaderMap) -> String {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost");
     format!("http://{}", host)
+}
+
+/// Without list parameters every row is returned unchanged, in repository order.
+fn listing(query: Option<ListQuery>, rows: Vec<serde_json::Value>) -> anyhow::Result<Listing> {
+    match query {
+        Some(query) => query.apply(rows),
+        None => Ok(Listing { rows, extra: Default::default() }),
+    }
+}
+
+fn envelope(mut body: serde_json::Value, extra: serde_json::Map<String, serde_json::Value>) -> Response {
+    body.as_object_mut().expect("JSON object").extend(extra);
+    Json(body).into_response()
 }
 
 async fn actor_ident(state:&S,email:&str)->Option<i64> {

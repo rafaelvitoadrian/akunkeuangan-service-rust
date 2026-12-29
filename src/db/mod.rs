@@ -8,6 +8,7 @@
 
 pub mod audit_gson;
 pub mod json_shape;
+pub mod list_query;
 pub mod memory;
 pub mod finance;
 #[cfg(feature = "postgres")]
@@ -198,6 +199,20 @@ pub trait Repository: Send + Sync {
         Box::pin(async move {
             let list = self.fetch_transaksi_by_akun(id_akun, email).await?;
             Ok(serde_json::to_vec(&serde_json::json!({"data": list, "IdAkun": id_akun}))?)
+        })
+    }
+    /// The same envelope for a filtered, sorted or paginated request.
+    fn query_transaksi_list_json<'a>(
+        &'a self,
+        id_akun: i64,
+        email: &'a str,
+        query: &'a list_query::ListQuery,
+    ) -> RepoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let listing = query.apply(self.fetch_transaksi_by_akun(id_akun, email).await?)?;
+            let mut body = serde_json::json!({"data": listing.rows, "IdAkun": id_akun});
+            body.as_object_mut().expect("JSON object").extend(listing.extra);
+            Ok(serde_json::to_vec(&body)?)
         })
     }
     fn fetch_transaksi_detail<'a>(
