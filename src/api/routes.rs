@@ -65,8 +65,8 @@ pub async fn login(
         };
 
     // Same lookup for every outcome; an unknown email leaves the field empty.
-    super::request_log::record_id("target_id", actor_ident(&state, email).await);
-    audit_login(&state, email, authenticated.is_some()).await;
+    let (target, ()) = tokio::join!(actor_ident(&state, email), audit_login(&state, email, authenticated.is_some()));
+    super::request_log::record_id("target_id", target);
     let Some(version) = authenticated else {
         tracing::warn!("login rejected: invalid credentials");
         return errors::login_invalid_credentials();
@@ -139,8 +139,8 @@ pub async fn loginv2(
         },
     };
     // Same lookup for every outcome; an unknown email leaves the field empty.
-    super::request_log::record_id("target_id", actor_ident(&state, email).await);
-    audit_login(&state, email, authenticated.is_some()).await;
+    let (target, ()) = tokio::join!(actor_ident(&state, email), audit_login(&state, email, authenticated.is_some()));
+    super::request_log::record_id("target_id", target);
     let Some(version) = authenticated else {
         tracing::warn!("login rejected: invalid credentials");
         // Berbeda dari /login: 400 + {"response": ...}
