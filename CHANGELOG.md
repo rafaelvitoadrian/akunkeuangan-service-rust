@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Optional export of metrics and warnings to Grafana over OTLP, off unless
+  `OTEL_EXPORTER_OTLP_ENDPOINT` is set. A slow or unreachable Grafana does not
+  affect requests. See docs/GRAFANA.md for the settings and a dashboard.
 - Optional `search`, direction, category and date filters, `sort_by`/`sort_order`
   and `page`/`limit` on the transaction, category, account and user lists.
   Requests without them keep the previous response. See docs/LIST-QUERY.md.
