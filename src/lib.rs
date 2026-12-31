@@ -99,6 +99,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             ),
         )
         .route("/api/v1/transaksikeuangan/report", get(api::routes::tk_report))
+        .route("/api/v1/transaksikeuangan/overview", get(api::routes::tk_overview))
         .route(
             "/api/v1/transaksikeuangan/detail",
             get(api::routes::tk_detail),

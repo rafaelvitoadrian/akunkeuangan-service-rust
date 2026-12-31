@@ -358,12 +358,17 @@ const USER_COLS: &str = concat!(
 /// The stored SALDO only covers transactions settled by the legacy engine, which
 /// does not run here. Active transactions it never settled are added on read, so
 /// the balance always agrees with the transaction list. Query without an alias.
-const AKUN_COLS: &str = concat!(
-    "ID,NAME,DESCRIPTION,ID_USER,",
+macro_rules! balance { () => {
     "(SELECT COALESCE(AKUNKEUANGAN.SALDO+SUM(v.amount),AKUNKEUANGAN.SALDO,SUM(v.amount)) FROM (\
         SELECT CASE tk.JENIS WHEN 1 THEN tk.NOMINAL WHEN 2 THEN -tk.NOMINAL END AS amount FROM TRANSAKSIKEUANGAN tk \
         WHERE tk.ID_AKUNTRANSAKSI=AKUNKEUANGAN.ID AND tk.archived_at IS NULL AND NOT EXISTS(\
-            SELECT 1 FROM CSV_SETTLEMENTINSTRUCTION_AKUNKEUANGAN s WHERE s.INSTRUCTIONREFERENCE=tk.INTERNALREFERENCE)) v)::text,",
+            SELECT 1 FROM CSV_SETTLEMENTINSTRUCTION_AKUNKEUANGAN s WHERE s.INSTRUCTIONREFERENCE=tk.INTERNALREFERENCE)) v)"
+} }
+const BALANCE: &str = balance!();
+const AKUN_COLS: &str = concat!(
+    "ID,NAME,DESCRIPTION,ID_USER,",
+    balance!(),
+    "::text,",
     "ACCOUNT_NUMBER,",
     utc_ts!("CREATEDDATE", "YYYY-MM-DD HH24:MI:SS"),
     ",",
@@ -1499,6 +1504,15 @@ impl Repository for PostgresRepo {
             // One snapshot, so totals, categories and chart points agree.
             let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
             let value = report::load(&mut tx, id_akun, email, query).await?;
+            tx.commit().await?;
+            Ok(value)
+        })
+    }
+    fn transaction_overview<'a>(&'a self, id_akun: i64, email: &'a str, query: &'a ListQuery) -> BoxFut<'a, Value> {
+        Box::pin(async move {
+            let date = match &query.date_to { Some(day) => day.parse()?, None => crate::util::app_now().date() };
+            let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+            let value = report::overview(&mut tx, id_akun, email, date).await?;
             tx.commit().await?;
             Ok(value)
         })

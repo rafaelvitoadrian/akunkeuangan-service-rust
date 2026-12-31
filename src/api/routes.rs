@@ -576,6 +576,32 @@ pub async fn tk_report(
     }
 }
 
+/// GET /api/v1/transaksikeuangan/overview?idAkun= → {"IdAkun": <long>, "data": {...}}
+/// Optional: date_from, date_to, jenis, category_id. See docs/LIST-QUERY.md.
+pub async fn tk_overview(
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<S>,
+    Extension(user): Extension<AuthUser>,
+) -> Response {
+    const PATH: &str = "/api/v1/transaksikeuangan/overview";
+    let Some(id_akun) = params.get("idAkun").and_then(|raw| raw.parse::<i64>().ok()) else {
+        return errors::invalid_parameter(PATH, "idAkun must be an integer");
+    };
+    // The start is always three whole months back; other filters do not apply.
+    let only_date_to = params.into_iter().filter(|(name, _)| name == "date_to").collect();
+    let query = match ListQuery::parse_report(&only_date_to) {
+        Ok(query) => query,
+        Err(message) => return errors::invalid_parameter(PATH, &message),
+    };
+    match state.repo.transaction_overview(id_akun, &user.0, &query).await {
+        Ok(overview) => Json(json!({ "data": overview, "IdAkun": id_akun })).into_response(),
+        Err(error) => {
+            errors::log_failure(&error);
+            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, PATH)
+        },
+    }
+}
+
 /// GET /api/v1/transaksikeuangan/detail?idAkun=&idTk= → {"IdAkun":..., "data": TransaksiPO}
 pub async fn tk_detail(
     Query(params): Query<HashMap<String, String>>,

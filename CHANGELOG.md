@@ -9,6 +9,9 @@
   legacy settlement engine never settled. It stayed 0 for new accounts before.
 - `GET /api/v1/transaksikeuangan/report` returns totals per category, chart
   points and three-month averages.
+- `GET /api/v1/transaksikeuangan/overview` returns the home screen's daily series
+  and the categories of the current week and month in one request; reports also
+  carry `opening_balance` and `closing_balance`.
 - Audit trail in the format of the Java service: every create, update and delete
   and every login attempt is recorded and can be searched through
   `/event/events` and `/event/evententries`. See docs/AUDIT.md. Migration

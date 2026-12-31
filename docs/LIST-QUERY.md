@@ -87,6 +87,7 @@ Filter opsional: `date_from`, `date_to`, `jenis`, `category_id`. Contoh isi
   "data": {
     "date_from": "2026-12-01", "date_to": "2026-12-31", "days": 31,
     "count": 3, "income": 1000.50, "expense": 200.25, "net": 800.25,
+    "opening_balance": 500.00, "closing_balance": 1300.25,
     "previous_three_month_average": { "income": 900.00, "expense": 150.00 },
     "categories": [
       { "category_id": 2, "category_name": "Gaji", "category_type": 1, "amount": 1000.50,
@@ -111,9 +112,41 @@ Filter opsional: `date_from`, `date_to`, `jenis`, `category_id`. Contoh isi
   bulan ini bila kosong), dibulatkan dua desimal.
 - `categories` diurutkan dari nominal terbesar; `category_id` `null` berarti tanpa
   kategori. Rata-rata per hari = `income` atau `expense` dibagi `days`.
+- `opening_balance` dan `closing_balance` adalah saldo kantong tepat sebelum
+  `date_from` dan pada akhir `date_to`: saldo sekarang dikurangi transaksi
+  sesudahnya. Dihitung menurut `jenis`, sama seperti `saldo` kantong, jadi
+  selisihnya bisa berbeda dari `net` bila `mismatched` tidak 0. `null` bila
+  `jenis` atau `category_id` dipakai.
 - `invalid` adalah transaksi tanpa nominal atau `jenis` yang valid; tidak ikut
   total. `undated` ikut total tetapi tidak masuk grafik.
 - Hanya tersedia pada backend PostgreSQL.
+
+## Ringkasan beranda
+
+```
+GET /api/v1/transaksikeuangan/overview?idAkun=1&date_to=2026-12-31
+```
+
+Satu permintaan untuk layar beranda; `date_to` opsional (bawaan: hari ini).
+
+```json
+{
+  "data": {
+    "date": "2026-12-31",
+    "daily": [{ "date": "2026-09-01", "income": 0, "expense": 200.25 }],
+    "week": { "date_from": "2026-12-28", "date_to": "2026-12-31", "categories": [] },
+    "month": { "date_from": "2026-12-01", "date_to": "2026-12-31", "categories": [
+      { "category_id": 7, "category_name": "Kuliner", "category_type": 2, "amount": 200.25, "count": 2 }
+    ] }
+  },
+  "IdAkun": 1
+}
+```
+
+- `daily` memuat setiap hari sejak tiga bulan kalender penuh sebelum bulan
+  `date_to`, cukup untuk membandingkan bulan ini dengan rata-rata tiga bulan dan
+  minggu ini dengan minggu lalu.
+- `week` dimulai hari Senin. Aturan arah dan `invalid` sama dengan laporan.
 
 ## Pemakaian untuk aplikasi Android (`ifintrack-android/flutter_app`)
 

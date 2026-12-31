@@ -49,6 +49,70 @@ fn buckets(start: Date, end: Date) -> Result<(&'static str, Vec<Date>)> {
     Ok((unit, std::iter::successors(Some(first), |date| date.checked_add(step).ok()).take_while(|date| *date <= end).collect()))
 }
 
+/// Every transaction from `from` until `to`, without other filters.
+fn between(from: Date, to: Option<Date>) -> Result<ListQuery> {
+    let all = ListQuery::parse_report(&Default::default()).map_err(anyhow::Error::msg)?;
+    Ok(ListQuery { date_from: Some(from.to_string()), date_to: to.map(|day| day.to_string()), ..all })
+}
+
+/// Balance at the start and at the end of the range: today's balance minus every
+/// later transaction. It counts by `jenis`, exactly as the account's `saldo` does.
+async fn balances(conn: &mut PgConnection, account: i64, email: &str, start: Date, end: Date) -> Result<(Value, Value)> {
+    let after = between(start, None)?;
+    let mut sql = QueryBuilder::new("WITH t AS (SELECT CASE tk.jenis WHEN 1 THEN tk.nominal WHEN 2 THEN -tk.nominal END AS amount,
+        ((tk.transaksi_date AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'UTC')::date AS day");
+    push_transaction_filter(&mut sql, account, email, &after);
+    sql.push(format!("),b AS (SELECT {BALANCE} AS saldo FROM akunkeuangan WHERE akunkeuangan.id=")).push_bind(account)
+        .push(" AND EXISTS(SELECT 1 FROM akunkeuangan ak JOIN users u ON u.id=ak.id_user WHERE ak.id=akunkeuangan.id AND ")
+        .push(OWNED).push_bind(email).push("))
+        SELECT (SELECT saldo-(SELECT COALESCE(SUM(amount),0) FROM t) FROM b)::text,
+        (SELECT saldo-(SELECT COALESCE(SUM(amount),0) FROM t WHERE day>").push_bind(end.to_string()).push("::text::date) FROM b)::text");
+    let row = sql.build().fetch_one(conn).await?;
+    let value = |index| -> Result<Value> { Ok(json_shape::fmt_decimal(row.try_get::<Option<&str>, _>(index)?)) };
+    Ok((value(0)?, value(1)?))
+}
+
+/// What the home screen shows, in one answer: a daily series that starts three
+/// whole months before the month of `date`, and the categories of the calendar
+/// week (from Monday) and month that end on `date`.
+pub(super) async fn overview(conn: &mut PgConnection, account: i64, email: &str, date: Date) -> Result<Value> {
+    let month = date.first_of_month();
+    let week = date.checked_sub(Span::new().days(i64::from(date.weekday().to_monday_zero_offset())))?;
+    let first = month.checked_sub(Span::new().months(3))?;
+    let range = between(first, Some(date))?;
+    let mut sql = source(account, email, &range);
+    sql.push("SELECT day::text,COALESCE(SUM(nominal) FILTER (WHERE direction=1),0)::text,COALESCE(SUM(nominal) FILTER (WHERE direction=2),0)::text");
+    push_valid(&mut sql, None);
+    sql.push(" GROUP BY day");
+    let mut sums = HashMap::new();
+    for row in sql.build().fetch_all(&mut *conn).await? {
+        sums.insert(row.try_get::<String, _>(0)?, (amount(&row, 1)?, amount(&row, 2)?));
+    }
+    let daily: Vec<_> = std::iter::successors(Some(first), |day| day.tomorrow().ok()).take_while(|day| *day <= date).map(|day| {
+        let (income, expense) = sums.remove(&day.to_string()).unwrap_or((json!(0), json!(0)));
+        json!({"date": day.to_string(), "income": income, "expense": expense})
+    }).collect();
+
+    let mut periods = Vec::new();
+    for from in [week, month] {
+        let range = between(from, Some(date))?;
+        let mut sql = source(account, email, &range);
+        sql.push("SELECT category_id,category_name,direction,SUM(nominal)::text,COUNT(*)");
+        push_valid(&mut sql, None);
+        sql.push(" GROUP BY category_id,category_name,direction ORDER BY SUM(nominal) DESC,category_id NULLS LAST,direction");
+        let categories = sql.build().fetch_all(&mut *conn).await?.iter().map(|row| Ok(json!({
+            "category_id": row.try_get::<Option<i64>, _>(0)?,
+            "category_name": text(row, 1)?,
+            "category_type": row.try_get::<Option<i32>, _>(2)?,
+            "amount": amount(row, 3)?,
+            "count": row.try_get::<i64, _>(4)?,
+        }))).collect::<Result<Vec<_>>>()?;
+        periods.push(json!({"date_from": from.to_string(), "date_to": date.to_string(), "categories": categories}));
+    }
+    let month = periods.pop();
+    Ok(json!({"date": date.to_string(), "daily": daily, "week": periods.pop(), "month": month}))
+}
+
 pub(super) async fn load(conn: &mut PgConnection, account: i64, email: &str, query: &ListQuery) -> Result<Value> {
     // `jenis` applies to the effective direction, not to the stored column.
     let direction = query.direction;
@@ -120,6 +184,11 @@ pub(super) async fn load(conn: &mut PgConnection, account: i64, email: &str, que
         interval = json!(unit);
         days = start.until(end)?.get_days() + 1;
     }
+    // A balance only makes sense for all transactions of the account.
+    let (opening, closing) = match (start, end) {
+        (Some(start), Some(end)) if direction.is_none() && query.category_id.is_none() => balances(conn, account, email, start, end).await?,
+        _ => (Value::Null, Value::Null),
+    };
     Ok(json!({
         "date_from": start.map(|v| v.to_string()),
         "date_to": end.map(|v| v.to_string()),
@@ -128,6 +197,8 @@ pub(super) async fn load(conn: &mut PgConnection, account: i64, email: &str, que
         "income": amount(&totals, 0)?,
         "expense": amount(&totals, 1)?,
         "net": amount(&totals, 2)?,
+        "opening_balance": opening,
+        "closing_balance": closing,
         "previous_three_month_average": {"income": average(true, None, 1), "expense": average(true, None, 2)},
         "categories": categories,
         "interval": interval,

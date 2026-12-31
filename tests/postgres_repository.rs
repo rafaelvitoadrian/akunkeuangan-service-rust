@@ -910,6 +910,10 @@ async fn transaction_reports_match_the_complete_list() {
         SELECT n,'t',$1,NULLIF(n%5,0),CASE WHEN n%29=0 THEN 3 ELSE 1+n%2 END,CASE WHEN n%31=0 THEN NULL WHEN n%37=0 THEN -5 ELSE n%90+0.25 END,
         CASE WHEN n%41=0 THEN NULL ELSE TIMESTAMP '2026-01-01 00:00:00'+n*INTERVAL '17 hours' END,CASE WHEN n%43=0 THEN now() END
         FROM generate_series(1,430) n").bind(account_id).execute(&pool).await.unwrap();
+    // One row is already part of the stored balance, as after an import.
+    sqlx::query("UPDATE transaksikeuangan SET internalreference='LUNAS' WHERE id=2").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO csv_settlementinstruction_akunkeuangan(instructionreference) VALUES('LUNAS')").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE akunkeuangan SET saldo=5000 WHERE id=$1").bind(account_id).execute(&pool).await.unwrap();
     let all = repo.fetch_transaksi_by_akun(account_id, email).await.unwrap();
 
     struct Entry { day: Option<String>, amount: Decimal, direction: i64, category: Option<i64>, mismatch: bool }
@@ -1022,8 +1026,66 @@ async fn transaction_reports_match_the_complete_list() {
             assert_eq!((report["date_from"].as_str(), report["date_to"].as_str()), (Some(from), Some(to)));
         }
 
+        // Balances count by `jenis` like the account does, so they lead to today's saldo.
+        if jenis.is_none() && category.is_none() {
+            let saldo = decimal(&repo.fetch_akun_keuangan_by_email(email).await.unwrap()[0]["saldo"]).unwrap();
+            let since = |keep: &dyn Fn(&str) -> bool| all.iter().filter(|row| row["transactionDate"].as_str().is_some_and(|v| keep(&v[..10])))
+                .filter_map(|row| Some(decimal(&row["nominal"])? * match row["jenis"].as_i64()? { 1 => Decimal::ONE, 2 => -Decimal::ONE, _ => return None }))
+                .sum::<Decimal>();
+            let (start, end) = (report["date_from"].as_str().unwrap(), report["date_to"].as_str().unwrap());
+            assert_eq!(decimal(&report["opening_balance"]).unwrap(), saldo - since(&|day| day >= start), "{uri}");
+            assert_eq!(decimal(&report["closing_balance"]).unwrap(), saldo - since(&|day| day > end), "{uri}");
+        } else {
+            assert_eq!((&report["opening_balance"], &report["closing_balance"]), (&Value::Null, &Value::Null), "{uri}");
+        }
+
         let foreign = fetch("stranger@example.test").await;
+        assert_eq!(foreign["data"]["closing_balance"], Value::Null);
         assert_eq!((&foreign["data"]["count"], &foreign["data"]["categories"], &foreign["data"]["invalid"]), (&json!(0), &json!([]), &json!(0)));
+    }
+
+    // The home screen's answer agrees with the same rows: 2026-08-05 is a Wednesday.
+    for (date, first, week, month) in [
+        ("2026-08-05", "2026-05-01", "2026-08-03", "2026-08-01"),
+        ("2026-11-01", "2026-08-01", "2026-10-26", "2026-11-01"),
+    ] {
+        let (user, stranger) = (signed(&repo, email).await, signed(&repo, "stranger@example.test").await);
+        let fetch = |token: String| {
+            let request = Request::builder().uri(format!("/api/v1/transaksikeuangan/overview?idAkun={account_id}&date_to={date}&jenis=1"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty()).unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<Value>(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+            }
+        };
+        let body = fetch(user).await;
+        let data = &body["data"];
+        assert_eq!((&body["IdAkun"], &data["date"]), (&json!(account_id), &json!(date)));
+        let total = |direction: i64, keep: &dyn Fn(&str) -> bool| entries.iter()
+            .filter(|e| e.direction == direction && e.day.as_deref().is_some_and(keep)).map(|e| e.amount).sum::<Decimal>();
+        let daily = data["daily"].as_array().unwrap();
+        assert_eq!((daily[0]["date"].as_str(), daily.last().unwrap()["date"].as_str()), (Some(first), Some(date)));
+        assert!(daily.windows(2).all(|w| w[0]["date"].as_str() < w[1]["date"].as_str()));
+        for row in daily {
+            let day = row["date"].as_str().unwrap();
+            assert_eq!(decimal(&row["income"]).unwrap(), total(1, &|d| d == day), "{day}");
+            assert_eq!(decimal(&row["expense"]).unwrap(), total(2, &|d| d == day), "{day}");
+        }
+        for (name, from) in [("week", week), ("month", month)] {
+            let period = &data[name];
+            assert_eq!((period["date_from"].as_str(), period["date_to"].as_str()), (Some(from), Some(date)));
+            let categories = period["categories"].as_array().unwrap();
+            assert!(categories.windows(2).all(|w| decimal(&w[0]["amount"]) >= decimal(&w[1]["amount"])));
+            for direction in [1, 2] {
+                let sum: Decimal = categories.iter().filter(|c| c["category_type"] == direction).map(|c| decimal(&c["amount"]).unwrap()).sum();
+                assert_eq!(sum, total(direction, &|d| d >= from && d <= date), "{name} {direction}");
+            }
+        }
+        let foreign = fetch(stranger).await;
+        assert_eq!(foreign["data"]["month"]["categories"], json!([]));
+        assert!(foreign["data"]["daily"].as_array().unwrap().iter().all(|row| row["income"] == 0 && row["expense"] == 0));
     }
     pool.close().await;
     db.finish().await;

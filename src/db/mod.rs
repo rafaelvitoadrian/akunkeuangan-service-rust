@@ -228,6 +228,15 @@ pub trait Repository: Send + Sync {
     ) -> RepoFuture<'a, Value> {
         Box::pin(async { anyhow::bail!("transaction reports require PostgreSQL") })
     }
+    /// Daily totals of four months and the categories of the week and month up to `date_to`.
+    fn transaction_overview<'a>(
+        &'a self,
+        _id_akun: i64,
+        _email: &'a str,
+        _query: &'a list_query::ListQuery,
+    ) -> RepoFuture<'a, Value> {
+        Box::pin(async { anyhow::bail!("transaction reports require PostgreSQL") })
+    }
     fn fetch_transaksi_detail<'a>(
         &'a self,
         id_akun: i64,
