@@ -387,6 +387,8 @@ async fn invalid_list_parameters_return_400_with_the_parameter_name() {
         ("/api/v1/transaksikeuangan/report", "idAkun"),
         ("/api/v1/transaksikeuangan/report?idAkun=1&date_to=0000-01-01", "date_to"),
         ("/api/v1/transaksikeuangan/report?idAkun=1&jenis=masuk", "jenis"),
+        ("/api/v1/transaksikeuangan/overview?date_to=2026-12-31", "idAkun"),
+        ("/api/v1/transaksikeuangan/overview?idAkun=1&date_to=31-12-2026", "date_to"),
         ("/api/v1/category/lists?idAkun=1&category_type=x", "category_type"),
         ("/api/v1/akunkeuangan?sort_order=up", "sort_order"),
         ("/api/v2/user?limit=x", "limit"),
