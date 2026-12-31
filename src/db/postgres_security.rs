@@ -58,13 +58,13 @@ impl AdminLock {
 }
 
 async fn role(conn: &mut PgConnection, id: i64) -> Result<Value> {
-    SecurityGraph::load(conn).await?.role(id)
+    SecurityGraph::load(conn, None).await?.role(id)
 }
 async fn profile(conn: &mut PgConnection, id: i64) -> Result<Value> {
-    SecurityGraph::load(conn).await?.profile(id)
+    SecurityGraph::load(conn, None).await?.profile(id)
 }
 pub(super) async fn assemble_user(conn: &mut PgConnection, raw: Value) -> Result<Value> {
-    SecurityGraph::load(conn).await?.assemble_user(&raw)
+    SecurityGraph::load(conn, None).await?.assemble_user(&raw)
 }
 async fn save_role(
     conn: &mut PgConnection,
@@ -262,7 +262,13 @@ impl PostgresRepo {
     }
     pub(super) async fn security_read(&self, query: SecurityQuery, email: &str) -> Result<Value> {
         let mut conn = self.pool.acquire().await?;
-        let graph = SecurityGraph::load(&mut conn).await?;
+        // Everyone asks for their own profiles after login; read only those.
+        if matches!(query, SecurityQuery::AuthorizedProfiles) {
+            let id = sqlx::query_scalar("SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1")
+                .bind(email).fetch_one(&mut *conn).await?;
+            return SecurityGraph::load(&mut conn, Some(id)).await?.profiles(id);
+        }
+        let graph = SecurityGraph::load(&mut conn, None).await?;
         match query {
             SecurityQuery::Roles(pattern) => {
                 let ids = if let Some(pattern) = pattern {
@@ -319,11 +325,7 @@ impl PostgresRepo {
                 };
                 Ok(json!(levels.values().collect::<Vec<_>>()))
             }
-            SecurityQuery::AuthorizedProfiles => {
-                let id=sqlx::query_scalar("SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1")
-                    .bind(email).fetch_one(&mut *conn).await?;
-                graph.profiles(id)
-            }
+            SecurityQuery::AuthorizedProfiles => unreachable!("handled above"),
         }
     }
     pub(super) async fn security_mutate(

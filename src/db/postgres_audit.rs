@@ -65,9 +65,24 @@ fn properties(mut fields: Vec<(&str, Value)>) -> String {
     Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).to_string()
 }
 
-async fn user_identifier(conn: &mut PgConnection, id: i64) -> Result<String> {
-    let row = sqlx::query("SELECT name,email,username FROM users WHERE id=$1").bind(id).fetch_one(conn).await?;
-    Ok(describe("UserPO", id, &[("name", text(&row, 0)?), ("email", text(&row, 1)?), ("username", text(&row, 2)?)]))
+fn user_identifier(row: &PgRow) -> Result<String> {
+    Ok(describe("UserPO", row.try_get(0)?, &[("name", text(row, 1)?), ("email", text(row, 2)?), ("username", text(row, 3)?)]))
+}
+const USER_SNAPSHOT: &str = "SELECT id,name,email,username,ident_master,ident_revision,
+    (SELECT count(*) FROM useraccountpermissionprofile WHERE user_id=users.id) FROM users";
+fn user_snapshot(row: &PgRow) -> Result<Snapshot> {
+    let identifier = user_identifier(row)?;
+    let profile = json!({"UserAccount": format!("User({identifier})"),
+        "PermissionProfile": "PermissionProfile(AKN/PERMISSION)"});
+    let profiles: i64 = row.try_get(6)?;
+    Ok(Snapshot {
+        data: properties(vec![("Name", json!(text(row, 1)?)), ("Email", json!(text(row, 2)?)),
+            ("Username", json!(text(row, 3)?)),
+            ("UserAccountPermissionProfileSet", (0..profiles).map(|_| profile.clone()).collect())]),
+        identifier,
+        master: row.try_get(4)?,
+        revision: row.try_get(5)?,
+    })
 }
 
 async fn snapshot(conn: &mut PgConnection, kind: Kind, id: i64) -> Result<Snapshot> {
@@ -121,23 +136,7 @@ async fn snapshot(conn: &mut PgConnection, kind: Kind, id: i64) -> Result<Snapsh
                 ..Default::default()
             }
         }
-        Kind::User => {
-            let row = sqlx::query("SELECT name,email,username,ident_master,ident_revision,
-                (SELECT count(*) FROM useraccountpermissionprofile WHERE user_id=users.id) FROM users WHERE id=$1")
-                .bind(id).fetch_one(&mut *conn).await?;
-            let identifier = user_identifier(conn, id).await?;
-            let profile = json!({"UserAccount": format!("User({identifier})"),
-                "PermissionProfile": "PermissionProfile(AKN/PERMISSION)"});
-            let profiles: i64 = row.try_get(5)?;
-            Snapshot {
-                data: properties(vec![("Name", json!(text(&row, 0)?)), ("Email", json!(text(&row, 1)?)),
-                    ("Username", json!(text(&row, 2)?)),
-                    ("UserAccountPermissionProfileSet", (0..profiles).map(|_| profile.clone()).collect())]),
-                identifier,
-                master: row.try_get(3)?,
-                revision: row.try_get(4)?,
-            }
-        }
+        Kind::User => user_snapshot(&sqlx::query(&format!("{USER_SNAPSHOT} WHERE id=$1")).bind(id).fetch_one(conn).await?)?,
         Kind::Role => {
             let row = sqlx::query("SELECT name,shortname,description,to_char(last_update,'YYYY-MM-DD HH24:MI:SS.US'),
                 activation_status,internal::text,applicable_for_poa::text,last_update_user::text FROM userrole WHERE id=$1")
@@ -166,7 +165,8 @@ async fn snapshot(conn: &mut PgConnection, kind: Kind, id: i64) -> Result<Snapsh
                 JOIN userrole r ON r.id=pr.role_id WHERE pr.profile_id=$1 ORDER BY r.shortname COLLATE \"C\"")
                 .bind(id).fetch_all(&mut *conn).await?;
             let owner = match row.try_get::<Option<i64>, _>(1)? {
-                Some(user) => Some(format!("User({})", user_identifier(conn, user).await?)),
+                Some(user) => Some(format!("User({})", user_identifier(&sqlx::query("SELECT id,name,email,username FROM users WHERE id=$1")
+                    .bind(user).fetch_one(conn).await?)?)),
                 None => None,
             };
             Snapshot {
@@ -188,11 +188,10 @@ pub(in crate::db) async fn record(conn: &mut PgConnection, kind: Kind, changes: 
     let origin = origin.unwrap_or_else(|| Origin {
         id: uuid::Uuid::new_v4().to_string(), path: "SYSTEM".into(), actor: None, remote_host: None,
     });
-    write_event(conn, &origin, kind_of_event, origin.actor.as_deref()).await?;
     for (action, id) in changes {
         let mut row = snapshot(conn, kind, *id).await?;
         if *action == DELETED { row.data = DELETED.into(); }
-        write_entry(conn, &origin.id, action, kind, *id, row).await?;
+        write(conn, &origin, kind_of_event, origin.actor.as_deref(), (action, kind, *id, row)).await?;
     }
     Ok(())
 }
@@ -204,44 +203,38 @@ pub(super) enum Session { Login, Refused, Logout }
 /// stored: people sometimes type their password in the email field.
 pub(super) async fn record_session(conn: &mut PgConnection, email: &str, session: Session) -> Result<()> {
     let Ok(origin) = ORIGIN.try_with(Origin::clone) else { return Ok(()) };
-    let user = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1")
+    let found = sqlx::query(&format!("{USER_SNAPSHOT} WHERE email=$1 AND ident_master IS NULL ORDER BY id LIMIT 1"))
         .bind(email).fetch_optional(&mut *conn).await?;
-    write_event(conn, &origin, "WEB_REQUEST", user.map(|_| email)).await?;
-    let mut row = match user {
-        Some(id) => snapshot(conn, Kind::User, id).await?,
-        None => Snapshot::default(),
-    };
+    let user: Option<i64> = found.as_ref().map(|row| row.try_get(0)).transpose()?;
+    let mut row = found.as_ref().map(user_snapshot).transpose()?.unwrap_or_default();
     row.data = match (session, user) {
         (Session::Login, _) => "Login succeeded",
         (Session::Refused, Some(_)) => "Login failed",
         (Session::Refused, None) => "Login failed: unknown account",
         (Session::Logout, _) => "Logout",
     }.into();
-    write_entry(conn, &origin.id, if session == Session::Refused { "ERROR" } else { "RESULT" }, Kind::User, user.unwrap_or(0), row).await
+    let action = if session == Session::Refused { "ERROR" } else { "RESULT" };
+    write(conn, &origin, "WEB_REQUEST", user.map(|_| email), (action, Kind::User, user.unwrap_or(0), row)).await
 }
 
-async fn write_event(conn: &mut PgConnection, origin: &Origin, event_type: &str, email: Option<&str>) -> Result<()> {
+/// Write one entry, and its event unless an earlier entry of the request did.
+async fn write(conn: &mut PgConnection, origin: &Origin, event_type: &str, email: Option<&str>,
+    (action, kind, id, row): (&str, Kind, i64, Snapshot)) -> Result<()> {
     let now = crate::util::app_now();
     let user = email.map(|email| abbreviate(&format!("AKN/{}", email.to_uppercase()), 120));
+    // Same threshold as Java, which counts UTF-16 units.
+    let compressed = if row.data.encode_utf16().count() > 90 { Some(audit_gson::deflate(row.data.as_bytes())?) } else { None };
     // A request can change data in more than one transaction but has one event.
-    sqlx::query("INSERT INTO auditevent(eventid,eventname,eventtype,username,participantmainid,eventtimestamp,nanosecondsontimestamp,remotehost)
-        SELECT $1,$2,$3,$4,$4,$5::text::timestamp,$6,$7 WHERE NOT EXISTS(SELECT FROM auditevent WHERE eventid=$1)")
+    sqlx::query("WITH event AS (
+            INSERT INTO auditevent(eventid,eventname,eventtype,username,participantmainid,eventtimestamp,nanosecondsontimestamp,remotehost)
+            SELECT $1,$2,$3,$4,$4,$5::text::timestamp,$6,$7 WHERE NOT EXISTS(SELECT FROM auditevent WHERE eventid=$1))
+        INSERT INTO auditevententry(eventid,entryname,entrytimestamp,nanosecondsontimestamp,businessidentifier,
+        entrydata,compressedentrydata,entityname,entityid,masterid,revisionid)
+        VALUES($1,$8,$5::text::timestamp,$6,$9,$10,$11,$12,$13,$14,$15)")
         .bind(&origin.id).bind(abbreviate(&origin.path, 250)).bind(event_type).bind(user)
         .bind(sql_time(now)).bind(now.subsec_nanosecond())
         .bind(origin.remote_host.as_deref().map(|v| abbreviate(v, 45)))
-        .execute(conn).await?;
-    Ok(())
-}
-
-async fn write_entry(conn: &mut PgConnection, event: &str, action: &str, kind: Kind, id: i64, row: Snapshot) -> Result<()> {
-    let now = crate::util::app_now();
-    // Same threshold as Java, which counts UTF-16 units.
-    let compressed = if row.data.encode_utf16().count() > 90 { Some(audit_gson::deflate(row.data.as_bytes())?) } else { None };
-    sqlx::query("INSERT INTO auditevententry(eventid,entryname,entrytimestamp,nanosecondsontimestamp,businessidentifier,
-        entrydata,compressedentrydata,entityname,entityid,masterid,revisionid)
-        VALUES($1,$2,$3::text::timestamp,$4,$5,$6,$7,$8,$9,$10,$11)")
-        .bind(event).bind(action).bind(sql_time(now)).bind(now.subsec_nanosecond())
-        .bind(left(&row.identifier, 512)).bind(compressed.is_none().then_some(row.data)).bind(compressed)
+        .bind(action).bind(left(&row.identifier, 512)).bind(compressed.is_none().then_some(row.data)).bind(compressed)
         .bind(kind.name()).bind(id).bind(row.master).bind(row.revision)
         .execute(conn).await?;
     Ok(())

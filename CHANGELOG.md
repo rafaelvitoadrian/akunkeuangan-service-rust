@@ -45,6 +45,9 @@
   transactions needs Initiate on `AkunKeuangan`, `Category` or `Transaction`, as the
   web and mobile apps already required. Other callers get 406. Reading own data
   is unchanged.
+- Faster login and permission check on a distant database: 3 instead of 12-13
+  database round trips each. Pooled connections are checked only after 5 idle
+  seconds, and 3 instead of 1 stay open.
 
 ## 1.0.1 - Unreleased
 

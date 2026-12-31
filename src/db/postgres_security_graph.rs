@@ -1,10 +1,11 @@
-//! Request-scoped security graph. Each table is read once regardless of the
-//! number of nested roles/functions; no cross-request permission cache.
-use super::{json_shape, postgres_impl::raw_users};
+//! Request-scoped security graph. All tables are read once, in one round trip,
+//! regardless of the number of nested roles/functions; no cross-request
+//! permission cache.
+use super::{json_shape, postgres_impl::{raw_users_sql, user_from_row}};
 use crate::security::{base, user_model};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use sqlx::{PgConnection, Row};
+use sqlx::{postgres::PgRow, Either, PgConnection, Row};
 use std::collections::BTreeMap;
 
 pub(super) struct SecurityGraph {
@@ -18,14 +19,47 @@ pub(super) struct SecurityGraph {
     assignments: BTreeMap<i64, Vec<i64>>,
 }
 
+/// Run fixed queries in one round trip and return the rows of each. There are no
+/// bind parameters here: never put request text in `queries`.
+async fn read_together<const N: usize>(conn: &mut PgConnection, queries: [String; N]) -> Result<[Vec<PgRow>; N]> {
+    let sql = queries.join(";");
+    let mut results = sqlx::raw_sql(&sql).fetch_many(conn);
+    let (mut done, mut rows) = (Vec::with_capacity(N), Vec::new());
+    while let Some(item) = std::future::poll_fn(|cx| results.as_mut().poll_next(cx)).await {
+        match item? {
+            Either::Right(row) => rows.push(row),
+            Either::Left(_) => done.push(std::mem::take(&mut rows)),
+        }
+    }
+    done.try_into().map_err(|_| anyhow::anyhow!("incomplete security data"))
+}
+
 impl SecurityGraph {
-    pub async fn load(conn: &mut PgConnection) -> Result<Self> {
+    /// Read the whole graph, or only what `user`'s own profiles need.
+    pub async fn load(conn: &mut PgConnection, user: Option<i64>) -> Result<Self> {
+        let (assigned, profile, profile_id) = match user {
+            Some(id) => {
+                let own = format!("IN (SELECT profile_id FROM useraccountpermissionprofile WHERE user_id={id})");
+                (format!("WHERE user_id={id}"), format!("WHERE id {own}"), format!("WHERE profile_id {own}"))
+            }
+            None => Default::default(),
+        };
+        let [users, auth, access, functions, roles, role_functions, profiles, profile_roles, assignments] =
+            read_together(conn, [
+                raw_users_sql(user),
+                "SELECT id,name FROM authlevel ORDER BY id".into(),
+                "SELECT id,name FROM accesslevel ORDER BY id".into(),
+                "SELECT id,function_name,description,authlevel_id FROM security_function ORDER BY id".into(),
+                "SELECT id,shortname,name,description,activation_status,to_char(last_update,'YYYY-MM-DD\"T\"HH24:MI:SS.US'),applicable_for_poa,internal FROM userrole ORDER BY id".into(),
+                "SELECT role_id,function_id,accesslevel_id FROM userrolefunction ORDER BY id".into(),
+                format!("SELECT id,name,user_id,deactivation_date::text FROM permissionprofile {profile} ORDER BY id"),
+                format!("SELECT profile_id,role_id FROM permissionprofile_userrole {profile_id} ORDER BY profile_id,role_id"),
+                format!("SELECT user_id,profile_id FROM useraccountpermissionprofile {assigned} ORDER BY user_id,profile_id"),
+            ]).await?;
         let mut graph = Self {
-            users: raw_users(conn)
-                .await?
-                .into_iter()
-                .map(|v| (v["id"].as_i64().expect("database user id"), v))
-                .collect(),
+            users: users.iter()
+                .map(|row| user_from_row(row, false).map(|v| (v["id"].as_i64().expect("database user id"), v)))
+                .collect::<Result<_>>()?,
             auth: BTreeMap::new(),
             access: BTreeMap::new(),
             functions: BTreeMap::new(),
@@ -34,11 +68,8 @@ impl SecurityGraph {
             profile_roles: BTreeMap::new(),
             assignments: BTreeMap::new(),
         };
-        for (table, is_access) in [("authlevel", false), ("accesslevel", true)] {
-            for row in sqlx::query(&format!("SELECT id,name FROM {table} ORDER BY id"))
-                .fetch_all(&mut *conn)
-                .await?
-            {
+        for (rows, is_access) in [(auth, false), (access, true)] {
+            for row in rows {
                 let id: i64 = row.get(0);
                 let mut v = base(id);
                 if is_access {
@@ -55,12 +86,7 @@ impl SecurityGraph {
                 }
             }
         }
-        for row in sqlx::query(
-            "SELECT id,function_name,description,authlevel_id FROM security_function ORDER BY id",
-        )
-        .fetch_all(&mut *conn)
-        .await?
-        {
+        for row in functions {
             let id: i64 = row.get(0);
             let mut v = base(id);
             v["identFunction"] = json!(id);
@@ -73,8 +99,7 @@ impl SecurityGraph {
             };
             graph.functions.insert(id, v);
         }
-        for row in sqlx::query("SELECT id,shortname,name,description,activation_status,to_char(last_update,'YYYY-MM-DD\"T\"HH24:MI:SS.US'),applicable_for_poa,internal FROM userrole ORDER BY id")
-            .fetch_all(&mut *conn).await? {
+        for row in roles {
             let id: i64 = row.get(0);
             let mut v = base(id);
             v["identUserRole"] = json!(id);
@@ -87,12 +112,7 @@ impl SecurityGraph {
             v["userRoleFunctions"] = json!([]);
             graph.roles.insert(id, v);
         }
-        for row in sqlx::query(
-            "SELECT role_id,function_id,accesslevel_id FROM userrolefunction ORDER BY id",
-        )
-        .fetch_all(&mut *conn)
-        .await?
-        {
+        for row in role_functions {
             let mut v = base(0); // Java's composite UserRoleFunction key has no Base.ident.
             v["function"] = graph
                 .functions
@@ -112,12 +132,7 @@ impl SecurityGraph {
                 .expect("role functions array")
                 .push(v);
         }
-        for row in sqlx::query(
-            "SELECT id,name,user_id,deactivation_date::text FROM permissionprofile ORDER BY id",
-        )
-        .fetch_all(&mut *conn)
-        .await?
-        {
+        for row in profiles {
             let id: i64 = row.get(0);
             let mut v = base(id);
             v["identPermissionProfile"] = json!(id);
@@ -129,20 +144,14 @@ impl SecurityGraph {
             v["individual"] = json!(!v["userAccount"].is_null());
             graph.profiles.insert(id, v);
         }
-        for row in sqlx::query(
-            "SELECT profile_id,role_id FROM permissionprofile_userrole ORDER BY profile_id,role_id",
-        )
-        .fetch_all(&mut *conn)
-        .await?
-        {
+        for row in profile_roles {
             graph
                 .profile_roles
                 .entry(row.get(0))
                 .or_default()
                 .push(row.get(1));
         }
-        for row in sqlx::query("SELECT user_id,profile_id FROM useraccountpermissionprofile ORDER BY user_id,profile_id")
-            .fetch_all(conn).await? {
+        for row in assignments {
             graph.assignments.entry(row.get(0)).or_default().push(row.get(1));
         }
         Ok(graph)

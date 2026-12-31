@@ -6,7 +6,7 @@ use akunkeuangan_service::{
     auth,
     db::{postgres_impl::PostgresRepo, Repository},
     models::*,
-    router, AppState,
+    router, security, AppState,
 };
 use axum::{
     body::Body,
@@ -1506,6 +1506,65 @@ async fn current_user_roles_profiles_and_frontend_forms_work_without_frontend_ch
     );
     drop(app);
     drop(repo);
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn own_profiles_match_the_full_user_model() {
+    let db = TestDb::new().await;
+    let repo = db.repo().await;
+    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
+    repo.provision_security_admin("admin@example.test").await.unwrap();
+    let models = repo.fetch_all_user_models().await.unwrap();
+    let mut profiles = models[0]["permissionProfiles"].as_array().unwrap().clone();
+    let roles = profiles[0]["userRoles"].clone();
+    // One shared and one individual profile: the latter also refers to its owner.
+    profiles.push(json!({"name":"own","userRoles":roles}));
+    let request: UsersRequest = serde_json::from_value(json!({"name":"Member","email":"member@example.test","username":"member",
+        "password":"initial-password","permissionProfiles":profiles,"lifecycleEntity":{"activationType":{"identActivationType":1}}})).unwrap();
+    repo.create_user_model(request).await.unwrap();
+    let models = repo.fetch_all_user_models().await.unwrap();
+    assert_eq!(models.len(), 2);
+    for model in &models {
+        let own = repo.security_query(security::SecurityQuery::AuthorizedProfiles, model["email"].as_str().unwrap()).await.unwrap();
+        assert!(!own.as_array().unwrap().is_empty());
+        assert_eq!(own, model["permissionProfiles"]);
+    }
+    drop(repo);
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn idle_connections_that_were_cut_are_replaced() {
+    let db = TestDb::new().await;
+    // The service connects through a relay, so the test can cut its connections.
+    let target = (db.options.get_host().to_string(), db.options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let relays = Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new()));
+    let open = relays.clone();
+    let relay = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let target = target.clone();
+            open.lock().await.spawn(async move {
+                let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    let options = db.options.clone().host("127.0.0.1").port(port);
+    let repo = PostgresRepo::connect_with_options(options, true).await.unwrap();
+    repo.bootstrap_user("admin@example.test", "initial-password").await.unwrap();
+    relays.lock().await.shutdown().await;
+    // Longer than the idle time after which connections are checked before use.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    for _ in 0..5 {
+        assert!(repo.session_version("admin@example.test").await.unwrap().is_some());
+    }
+    drop(repo);
+    relay.abort();
     db.finish().await;
 }
 

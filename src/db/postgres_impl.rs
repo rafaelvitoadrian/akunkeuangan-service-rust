@@ -25,6 +25,8 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres
 
 /// Same bound as the pool acquire timeout: a stuck statement must not hold a
 /// connection forever.
+/// Idle time after which a pooled connection is checked before use.
+const IDLE_CHECK: Duration = Duration::from_secs(5);
 const STATEMENT_TIMEOUT: &str = "SET statement_timeout='30s'";
 
 pub struct PostgresRepo {
@@ -181,9 +183,20 @@ impl PostgresRepo {
         auto_migrate: bool,
     ) -> Result<Self> {
         let pool = PgPoolOptions::new()
-            .min_connections(1)
+            // Warm connections keep their prepared statements.
+            .min_connections(3)
             .max_connections(15)
             .acquire_timeout(Duration::from_secs(30))
+            // The pool pings a connection when it is returned. Repeating that before
+            // every query doubles the wait on a distant database, so only connections
+            // that have been idle for a while are checked again.
+            .test_before_acquire(false)
+            .before_acquire(|conn, meta| {
+                Box::pin(async move {
+                    if meta.idle_for >= IDLE_CHECK { sqlx::Connection::ping(conn).await?; }
+                    Ok(true)
+                })
+            })
             .after_connect(|conn, _| {
                 Box::pin(async move {
                     sqlx::query("SET TIME ZONE 'UTC'").execute(&mut *conn).await?;
@@ -420,7 +433,7 @@ fn read_lifecycle(row: &PgRow, off: usize, strict: bool) -> Result<Lifecycle> {
 fn text(row: &PgRow, index: usize) -> Result<Option<String>> {
     Ok(row.try_get(index)?)
 }
-fn user_from_row(row: &PgRow, strict: bool) -> Result<Value> {
+pub(super) fn user_from_row(row: &PgRow, strict: bool) -> Result<Value> {
     Ok(json_shape::user_json(
         row.try_get(0)?,
         &read_lifecycle(row, 9, strict)?,
@@ -435,12 +448,17 @@ fn user_from_row(row: &PgRow, strict: bool) -> Result<Value> {
     ))
 }
 
-pub(super) async fn raw_users(conn: &mut PgConnection) -> Result<Vec<Value>> {
-    // Masters plus the rows a graph can reference; other revisions only add cost.
-    sqlx::query(&format!("SELECT {USER_COLS},{LC_COLS} FROM USERS WHERE ident_master IS NULL
-        OR id IN (SELECT user_id FROM permissionprofile WHERE user_id IS NOT NULL)
-        OR id IN (SELECT DISTINCT ident_lastupdateuser FROM users WHERE ident_lastupdateuser IS NOT NULL) ORDER BY ID"))
-        .fetch_all(conn).await?.iter().map(|row| user_from_row(row, false)).collect()
+/// Users a security graph can reference: everyone, or the owners of one user's profiles.
+pub(super) fn raw_users_sql(user: Option<i64>) -> String {
+    let filter = match user {
+        Some(id) => format!("id IN (SELECT p.user_id FROM permissionprofile p
+            JOIN useraccountpermissionprofile a ON a.profile_id=p.id WHERE a.user_id={id})"),
+        // Masters plus the rows a graph can reference; other revisions only add cost.
+        None => "ident_master IS NULL
+            OR id IN (SELECT user_id FROM permissionprofile WHERE user_id IS NOT NULL)
+            OR id IN (SELECT DISTINCT ident_lastupdateuser FROM users WHERE ident_lastupdateuser IS NOT NULL)".into(),
+    };
+    format!("SELECT {USER_COLS},{LC_COLS} FROM USERS WHERE {filter} ORDER BY ID")
 }
 fn akun_from_row(row: &PgRow, strict: bool) -> Result<Value> {
     Ok(json_shape::akun_json(
@@ -1204,7 +1222,7 @@ impl Repository for PostgresRepo {
     fn fetch_all_user_models(&self) -> BoxFut<'_, Vec<Value>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await?;
-            let graph = super::postgres_security_graph::SecurityGraph::load(&mut conn).await?;
+            let graph = super::postgres_security_graph::SecurityGraph::load(&mut conn, None).await?;
             graph.master_users()
         })
     }
@@ -1540,10 +1558,9 @@ impl Repository for PostgresRepo {
     }
     fn record_login<'a>(&'a self, email: &'a str, success: bool) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            audit::record_session(&mut tx, email, if success { audit::Session::Login } else { audit::Session::Refused }).await?;
-            tx.commit().await?;
-            Ok(())
+            // One statement writes the event and its entry, so no transaction is needed.
+            let mut conn = self.pool.acquire().await?;
+            audit::record_session(&mut conn, email, if success { audit::Session::Login } else { audit::Session::Refused }).await
         })
     }
 }
