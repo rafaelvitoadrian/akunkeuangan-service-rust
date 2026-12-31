@@ -87,7 +87,7 @@ Filter opsional: `date_from`, `date_to`, `jenis`, `category_id`. Contoh isi
   "data": {
     "date_from": "2026-12-01", "date_to": "2026-12-31", "days": 31,
     "count": 3, "income": 1000.50, "expense": 200.25, "net": 800.25,
-    "opening_balance": 500.00, "closing_balance": 1300.25,
+    "opening_balance": 500.00, "closing_balance": 1300.25, "transfer_net": 0,
     "previous_three_month_average": { "income": 900.00, "expense": 150.00 },
     "categories": [
       { "category_id": 2, "category_name": "Gaji", "category_type": 1, "amount": 1000.50,
@@ -96,7 +96,7 @@ Filter opsional: `date_from`, `date_to`, `jenis`, `category_id`. Contoh isi
         "count": 2, "previous_three_month_average": 150.00 }
     ],
     "interval": "day",
-    "buckets": [{ "date": "2026-12-01", "income": 0, "expense": 200.25 }],
+    "buckets": [{ "date": "2026-12-01", "income": 0, "expense": 200.25, "balance": 299.75 }],
     "mismatched": 0, "undated": 0, "invalid": 0
   },
   "IdAkun": 1
@@ -115,8 +115,11 @@ Filter opsional: `date_from`, `date_to`, `jenis`, `category_id`. Contoh isi
 - `opening_balance` dan `closing_balance` adalah saldo kantong tepat sebelum
   `date_from` dan pada akhir `date_to`: saldo sekarang dikurangi transaksi
   sesudahnya. Dihitung menurut `jenis`, sama seperti `saldo` kantong, jadi
-  selisihnya bisa berbeda dari `net` bila `mismatched` tidak 0. `null` bila
-  `jenis` atau `category_id` dipakai.
+  selisihnya bisa berbeda dari `net` bila `mismatched` tidak 0.
+- `transfer_net` adalah uang yang masuk dari kantong lain dikurangi yang keluar.
+  Transfer mengubah saldo, tetapi tidak dihitung sebagai `income` atau `expense`.
+- `buckets[].balance` adalah saldo pada akhir titik grafik itu, termasuk transfer.
+  Ketiga data saldo ini `null` bila `jenis` atau `category_id` dipakai.
 - `invalid` adalah transaksi tanpa nominal atau `jenis` yang valid; tidak ikut
   total. `undated` ikut total tetapi tidak masuk grafik.
 - Hanya tersedia pada backend PostgreSQL.

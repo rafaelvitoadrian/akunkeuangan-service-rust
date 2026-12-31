@@ -1035,8 +1035,13 @@ async fn transaction_reports_match_the_complete_list() {
             let (start, end) = (report["date_from"].as_str().unwrap(), report["date_to"].as_str().unwrap());
             assert_eq!(decimal(&report["opening_balance"]).unwrap(), saldo - since(&|day| day >= start), "{uri}");
             assert_eq!(decimal(&report["closing_balance"]).unwrap(), saldo - since(&|day| day > end), "{uri}");
+            for bucket in buckets {
+                let prefix = &bucket["date"].as_str().unwrap()[..width];
+                assert_eq!(decimal(&bucket["balance"]).unwrap(), saldo - since(&|day| day > end || &day[..width] > prefix), "{uri} {prefix}");
+            }
         } else {
             assert_eq!((&report["opening_balance"], &report["closing_balance"]), (&Value::Null, &Value::Null), "{uri}");
+            assert!(report["transfer_net"].is_null() && buckets.iter().all(|bucket| bucket["balance"].is_null()), "{uri}");
         }
 
         let foreign = fetch("stranger@example.test").await;
@@ -2864,6 +2869,15 @@ async fn transfers_move_both_balances_without_counting_as_income_or_expense() {
     assert_eq!(figures(&app, &mine, wallet).await, (250.5, 0.0, 0.0, 1));
     let (_, overview) = send(&app, "GET", &format!("{tk}/overview?idAkun={wallet}&date_to=2026-12-31"), Some(&mine), "", jm).await;
     assert_eq!(overview["data"]["month"]["categories"], json!([]));
+    // The balance per day follows the transfer, although it is no income or expense.
+    for (id, opening, days, moved) in [(bank, 0.0, [1000.0, 747.0, 747.0], -250.5), (wallet, 0.0, [0.0, 250.5, 250.5], 250.5)] {
+        let uri = format!("{tk}/report?idAkun={id}&date_from=2026-12-01&date_to=2026-12-03");
+        let (_, report) = send(&app, "GET", &uri, Some(&mine), "", jm).await;
+        let report = &report["data"];
+        let balance: Vec<_> = report["buckets"].as_array().unwrap().iter().map(|bucket| bucket["balance"].as_f64().unwrap()).collect();
+        assert_eq!((report["opening_balance"].as_f64(), balance.as_slice(), report["transfer_net"].as_f64()), (Some(opening), days.as_slice(), Some(moved)));
+        assert_eq!(report["closing_balance"].as_f64(), Some(days[2]));
+    }
 
     // Both sides name the other account, in every list and in the detail.
     let received = saved["to"]["id"].as_i64().unwrap();
