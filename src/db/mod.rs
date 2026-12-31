@@ -62,7 +62,7 @@ pub trait Repository: Send + Sync {
                 Category(req, false) => self.update_category(req).await,
                 Transaction(req, true) => self.create_transaksi(req).await,
                 Transaction(req, false) => self.update_transaksi(req).await,
-                _ => anyhow::bail!("archiving requires PostgreSQL"),
+                _ => anyhow::bail!("this change requires PostgreSQL"),
             }
         })
     }
@@ -236,6 +236,15 @@ pub trait Repository: Send + Sync {
         _query: &'a list_query::ListQuery,
     ) -> RepoFuture<'a, Value> {
         Box::pin(async { anyhow::bail!("transaction reports require PostgreSQL") })
+    }
+    /// Budgets of one account in the periods around `date_to`.
+    fn budgets<'a>(
+        &'a self,
+        _id_akun: i64,
+        _email: &'a str,
+        _query: &'a list_query::ListQuery,
+    ) -> RepoFuture<'a, Vec<Value>> {
+        Box::pin(async { anyhow::bail!("budgets require PostgreSQL") })
     }
     fn fetch_transaksi_detail<'a>(
         &'a self,

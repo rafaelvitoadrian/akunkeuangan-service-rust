@@ -156,7 +156,7 @@ async fn migrations_are_concurrent_repeatable_preserve_data_and_reject_checksum_
             .fetch_one(&pool)
             .await
             .unwrap(),
-        6
+        7
     );
     sqlx::query("UPDATE _sqlx_migrations SET checksum=decode('00','hex')")
         .execute(&pool)
@@ -2790,5 +2790,188 @@ async fn http_finance_and_user_archive_respect_ownership_permissions_and_json() 
     );
     drop(app);
     drop(repo);
+    db.finish().await;
+}
+
+/// Balance, income and expense of an account as the apps see them.
+async fn figures(app: &Router, token: &str, account: i64) -> (f64, f64, f64, i64) {
+    let jm = "application/json";
+    let (_, list) = send(app, "GET", &format!("/api/v1/transaksikeuangan/lists?idAkun={account}&limit=50"), Some(token), "", jm).await;
+    let (_, report) = send(app, "GET", &format!("/api/v1/transaksikeuangan/report?idAkun={account}"), Some(token), "", jm).await;
+    let (_, one) = send(app, "GET", &format!("/api/v1/akunkeuangan/{account}"), Some(token), "", jm).await;
+    let (income, expense) = (list["summary"]["income"].as_f64().unwrap(), list["summary"]["expense"].as_f64().unwrap());
+    assert_eq!((report["data"]["income"].as_f64(), report["data"]["expense"].as_f64()), (Some(income), Some(expense)), "{list} {report}");
+    if !report["data"]["closing_balance"].is_null() {
+        assert_eq!(report["data"]["closing_balance"], one["saldo"], "{one} {report}");
+    }
+    (one["saldo"].as_f64().unwrap_or(0.0), income, expense, list["pagination"]["total"].as_i64().unwrap())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn transfers_move_both_balances_without_counting_as_income_or_expense() {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    let pool = db.pool().await;
+    let (email, other) = ("transfer@example.test", "stranger@example.test");
+    for user in [email, other] {
+        repo.bootstrap_user(user, "isolated-secret").await.unwrap();
+    }
+    sqlx::query("DELETE FROM useraccountpermissionprofile WHERE user_id=(SELECT id FROM users WHERE email=$1 AND ident_master IS NULL)")
+        .bind(other).execute(&pool).await.unwrap();
+    grant(&pool, other, "Transaction", 2).await;
+    let mut accounts = Vec::new();
+    for (name, user) in [("Bank", email), ("Dompet", email), ("Asing", other)] {
+        let owner = repo.resolve_actor_ident(user).await.unwrap().unwrap();
+        accounts.push(repo.create_akun_keuangan(account(name, owner, 0, 1), user).await.unwrap()["id"].as_i64().unwrap());
+    }
+    let (bank, wallet, foreign) = (accounts[0], accounts[1], accounts[2]);
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let (mine, theirs) = (signed(&repo, email).await, signed(&repo, other).await);
+    let (path, tk, jm) = ("/api/v1/transfer", "/api/v1/transaksikeuangan", "application/json");
+    let income = json!({"name":"Gaji","idAkunKeuangan":bank,"jenis":1,"nominal":1000,"transactionDate":"2026-12-01T01:00:00"});
+    assert_eq!(send(&app, "POST", tk, Some(&mine), &income.to_string(), jm).await.0, StatusCode::OK);
+
+    let request = |from: i64, to: i64, extra: Value| {
+        let mut body = json!({"requestId":"7b0f8e0e-2f3c-4a55-9d0e-0f0a4a0c1b11","fromAccount":from,"toAccount":to,"nominal":250.5,
+            "fee":2.5,"description":"Uang jajan","transactionDate":"2026-12-02T03:00:00"});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body.to_string()
+    };
+    for (body, status) in [
+        (request(bank, bank, json!({})), StatusCode::BAD_REQUEST),
+        (request(bank, wallet, json!({"nominal":0})), StatusCode::BAD_REQUEST),
+        (request(bank, wallet, json!({"nominal":-5})), StatusCode::BAD_REQUEST),
+        (request(bank, wallet, json!({"fee":-1})), StatusCode::BAD_REQUEST),
+        (request(bank, wallet, json!({"nominal":null})), StatusCode::BAD_REQUEST),
+        (request(bank, wallet, json!({"transactionDate":null})), StatusCode::BAD_REQUEST),
+        (request(bank, wallet, json!({"requestId":"bukan-uuid"})), StatusCode::BAD_REQUEST),
+        (request(bank, foreign, json!({})), StatusCode::NOT_FOUND),
+        (request(foreign, bank, json!({})), StatusCode::NOT_FOUND),
+        (request(bank, 999_999, json!({})), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(send(&app, "POST", path, Some(&mine), &body, jm).await.0, status, "{body}");
+    }
+    assert_eq!(send(&app, "POST", path, Some(&theirs), &request(foreign, bank, json!({})), jm).await.0, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(figures(&app, &mine, bank).await, (1000.0, 1000.0, 0.0, 1));
+
+    let (status, saved) = send(&app, "POST", path, Some(&mine), &request(bank, wallet, json!({})), jm).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!((&saved["from"]["name"], &saved["to"]["name"], &saved["fee"]["nominal"]), (&json!("Transfer ke Dompet"), &json!("Transfer dari Bank"), &json!(2.5)));
+    // Only the fee is an expense, and sending the same request again changes nothing.
+    assert_eq!(send(&app, "POST", path, Some(&mine), &request(bank, wallet, json!({})), jm).await.0, StatusCode::CONFLICT);
+    assert_eq!(figures(&app, &mine, bank).await, (747.0, 1000.0, 2.5, 3));
+    assert_eq!(figures(&app, &mine, wallet).await, (250.5, 0.0, 0.0, 1));
+    let (_, overview) = send(&app, "GET", &format!("{tk}/overview?idAkun={wallet}&date_to=2026-12-31"), Some(&mine), "", jm).await;
+    assert_eq!(overview["data"]["month"]["categories"], json!([]));
+
+    // Both sides name the other account, in every list and in the detail.
+    let received = saved["to"]["id"].as_i64().unwrap();
+    let expected = json!({"id": saved["id"], "account": {"id": bank, "name": "Bank"}});
+    for uri in [format!("{tk}/lists?idAkun={wallet}"), format!("{tk}/lists?idAkun={wallet}&limit=5")] {
+        assert_eq!(send(&app, "GET", &uri, Some(&mine), "", jm).await.1["data"][0]["transfer"], expected);
+    }
+    let (_, detail) = send(&app, "GET", &format!("{tk}/detail?idAkun={wallet}&idTk={received}"), Some(&mine), "", jm).await;
+    assert_eq!(detail["data"]["transfer"], expected);
+    let fee = format!("{tk}/detail?idAkun={bank}&idTk={}", saved["fee"]["id"]);
+    assert!(send(&app, "GET", &fee, Some(&mine), "", jm).await.1["data"].get("transfer").is_none());
+
+    // One side cannot be edited alone; deleting either one removes both.
+    let mut edited = saved["to"].clone();
+    edited["nominal"] = json!(1);
+    assert_eq!(send(&app, "PUT", tk, Some(&mine), &edited.to_string(), jm).await.0, StatusCode::CONFLICT);
+    assert_eq!(send(&app, "DELETE", &format!("{tk}/{received}"), Some(&mine), "", jm).await.0, StatusCode::OK);
+    assert_eq!(figures(&app, &mine, bank).await, (997.5, 1000.0, 2.5, 2));
+    assert_eq!(figures(&app, &mine, wallet).await, (0.0, 0.0, 0.0, 0));
+    let deleted: i64 = sqlx::query_scalar("SELECT count(*) FROM auditevententry WHERE entryname='DELETED' AND entityname LIKE '%TransaksiKeuangan%'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(deleted, 2);
+    let (status, plain) = send(&app, "POST", path, Some(&mine), &request(wallet, bank, json!({"requestId":null,"fee":0})), jm).await;
+    assert_eq!((status, &plain["fee"]), (StatusCode::OK, &Value::Null));
+    pool.close().await;
+    drop((app, repo));
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn budgets_report_spending_of_the_current_period() {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    let pool = db.pool().await;
+    let (email, other) = ("budget@example.test", "stranger@example.test");
+    let mut accounts = Vec::new();
+    for user in [email, other] {
+        repo.bootstrap_user(user, "isolated-secret").await.unwrap();
+        let owner = repo.resolve_actor_ident(user).await.unwrap().unwrap();
+        accounts.push(repo.create_akun_keuangan(account("Dompet", owner, 0, 1), user).await.unwrap()["id"].as_i64().unwrap());
+    }
+    let (wallet, foreign) = (accounts[0], accounts[1]);
+    sqlx::query("INSERT INTO category(id,category_name,category_type,id_akuntransaksi) VALUES (1,'Kuliner',2,$1),(2,'Gaji',1,$1),(3,'Parkir',2,$1),(4,'Asing',2,$2)")
+        .bind(wallet).bind(foreign).execute(&pool).await.unwrap();
+    // 10 December 2026 is a Thursday; its week runs from 7 to 13 December.
+    sqlx::query("INSERT INTO transaksikeuangan(name,id_akuntransaksi,category_id,jenis,nominal,transaksi_date) SELECT 't',$1,c,j,n,d::timestamp FROM (VALUES
+        (1,2,999,'2026-11-30 12:00'),(1,2,300,'2026-12-01 12:00'),(1,2,100,'2026-12-08 12:00'),(1,2,50,'2026-12-20 12:00'),
+        (3,2,40,'2026-12-10 12:00'),(2,1,5000,'2026-12-01 12:00'),(1,2,7,'2027-01-01 12:00')) v(c,j,n,d)").bind(wallet).execute(&pool).await.unwrap();
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let (mine, theirs) = (signed(&repo, email).await, signed(&repo, other).await);
+    let (path, jm) = ("/api/v1/budget", "application/json");
+    for (body, status) in [
+        (json!({"idAkun":wallet,"amount":0}), StatusCode::BAD_REQUEST),
+        (json!({"idAkun":wallet}), StatusCode::BAD_REQUEST),
+        (json!({"idAkun":wallet,"amount":10,"period":"year"}), StatusCode::BAD_REQUEST),
+        (json!({"idAkun":wallet,"amount":10,"category_id":2}), StatusCode::BAD_REQUEST),
+        (json!({"idAkun":wallet,"amount":10,"category_id":4}), StatusCode::NOT_FOUND),
+        (json!({"idAkun":foreign,"amount":10}), StatusCode::NOT_FOUND),
+        (json!({"amount":10}), StatusCode::BAD_REQUEST),
+        (json!({"idAkun":wallet,"amount":2000}), StatusCode::OK),
+        (json!({"idAkun":wallet,"amount":500,"category_id":1,"period":"month"}), StatusCode::OK),
+        (json!({"idAkun":wallet,"amount":500,"category_id":1}), StatusCode::CONFLICT),
+        (json!({"idAkun":wallet,"amount":80,"category_id":1,"period":"week"}), StatusCode::OK),
+    ] {
+        assert_eq!(send(&app, "POST", path, Some(&mine), &body.to_string(), jm).await.0, status, "{body}");
+    }
+    let uri = format!("{path}?idAkun={wallet}&date=2026-12-10");
+    let (_, body) = send(&app, "GET", &uri, Some(&mine), "", jm).await;
+    let row = |index: usize| {
+        let row = &body["data"][index];
+        let number = |name: &str| row[name].as_f64().unwrap();
+        ((row["category_name"].as_str(), row["period"].as_str().unwrap(), row["date_from"].as_str().unwrap(), row["date_to"].as_str().unwrap(), row["days_left"].as_i64().unwrap()),
+         ["amount", "spent", "remaining", "daily_average", "projected", "recommended_daily"].map(number))
+    };
+    assert_eq!(body["data"].as_array().unwrap().len(), 3, "{body}");
+    assert_eq!(row(0), ((None, "month", "2026-12-01", "2026-12-31", 22), [2000.0, 490.0, 1510.0, 44.0, 1364.0, 68.64]));
+    assert_eq!(row(1), ((Some("Kuliner"), "month", "2026-12-01", "2026-12-31", 22), [500.0, 450.0, 50.0, 40.0, 1240.0, 2.27]));
+    // Overspent: nothing is left to spend on the remaining days.
+    assert_eq!(row(2), ((Some("Kuliner"), "week", "2026-12-07", "2026-12-13", 4), [80.0, 100.0, -20.0, 25.0, 175.0, 0.0]));
+    assert_eq!(send(&app, "GET", &format!("{path}?idAkun={wallet}&date=2026-02-30"), Some(&mine), "", jm).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "GET", path, Some(&mine), "", jm).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "GET", &uri, Some(&theirs), "", jm).await.1["data"], json!([]));
+
+    let id = body["data"][1]["id"].as_i64().unwrap();
+    let change = |id: i64, extra: Value| {
+        let mut body = json!({"id":id,"idAkun":wallet,"amount":900,"category_id":3});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body.to_string()
+    };
+    assert_eq!(send(&app, "PUT", path, Some(&theirs), &change(id, json!({"idAkun":foreign,"category_id":4})), jm).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, "PUT", path, Some(&mine), &change(0, json!({})), jm).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "PUT", path, Some(&mine), &change(id, json!({"category_id":null})), jm).await.0, StatusCode::CONFLICT);
+    assert_eq!(send(&app, "PUT", path, Some(&mine), &change(id, json!({})), jm).await.0, StatusCode::OK);
+    let (_, body) = send(&app, "GET", &uri, Some(&mine), "", jm).await;
+    assert_eq!((&body["data"][1]["category_name"], &body["data"][1]["amount"], &body["data"][1]["spent"]), (&json!("Parkir"), &json!(900), &json!(40)));
+    // Budgets end with their category; a deleted one can be created again.
+    assert_eq!(send(&app, "DELETE", &format!("{path}/{id}"), Some(&theirs), "", jm).await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE transaksikeuangan SET archived_at=now() WHERE category_id=3").execute(&pool).await.unwrap();
+    assert_eq!(send(&app, "DELETE", "/api/v1/category/3", Some(&mine), "", jm).await.0, StatusCode::OK);
+    assert_eq!(send(&app, "DELETE", &format!("{path}/{id}"), Some(&mine), "", jm).await.0, StatusCode::NOT_FOUND);
+    let total = body["data"][0]["id"].as_i64().unwrap();
+    assert_eq!(send(&app, "DELETE", &format!("{path}/{total}"), Some(&mine), "", jm).await.0, StatusCode::OK);
+    assert_eq!(send(&app, "POST", path, Some(&mine), &json!({"idAkun":wallet,"amount":1}).to_string(), jm).await.0, StatusCode::OK);
+    let entries: Vec<(String, i64)> = sqlx::query_as("SELECT entryname,count(*) FROM auditevententry WHERE entityname LIKE '%Budget%' GROUP BY 1 ORDER BY 1")
+        .fetch_all(&pool).await.unwrap();
+    assert_eq!(entries, [("CREATED".to_string(), 4), ("DELETED".to_string(), 2), ("UPDATED".to_string(), 1)]);
+    pool.close().await;
+    drop((app, repo));
     db.finish().await;
 }

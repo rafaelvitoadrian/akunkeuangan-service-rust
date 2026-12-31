@@ -13,6 +13,8 @@ satu baris `auditevententry` per data yang berubah.
 | Buat, ubah pengguna; ganti password | Sama seperti kantong | `User` |
 | Buat, ubah kategori | `CREATED`, `UPDATED` | `Category` |
 | Buat, ubah transaksi | `CREATED`, `UPDATED` | `TransaksiKeuangan` |
+| Transfer antar kantong | `CREATED` untuk tiap sisi dan biayanya | `TransaksiKeuangan` |
+| Buat, ubah anggaran | `CREATED`, `UPDATED` | `Budget` |
 | Buat, ubah role | `CREATED`, `UPDATED` | `UserRole` |
 | Buat, ubah, nonaktifkan profil izin | `CREATED`, `UPDATED` | `PermissionProfile` |
 | Hapus data apa pun | `DELETED`, isi `data` juga `DELETED` | sesuai data |

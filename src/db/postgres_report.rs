@@ -3,12 +3,12 @@
 use super::*;
 use jiff::{civil::Date, Span};
 
-/// `r`: one row per matching transaction. A valid category type decides the
+/// `r`: one row per matching transaction, without transfers between accounts. A valid category type decides the
 /// direction; `valid` marks rows whose amount and `jenis` can be totalled.
-fn source<'a>(account: i64, email: &'a str, query: &'a ListQuery) -> QueryBuilder<'a, Postgres> {
+pub(super) fn source<'a>(account: i64, email: &'a str, query: &'a ListQuery) -> QueryBuilder<'a, Postgres> {
     let mut sql = QueryBuilder::new("WITH t AS (SELECT tk.category_id,tk.jenis,tk.nominal,tk.transaksi_date");
     push_transaction_filter(&mut sql, account, email, query);
-    sql.push("),c AS (SELECT c.id,c.category_name,CASE WHEN c.category_type IN (1,2) THEN c.category_type END AS category_type
+    sql.push(" AND tk.transfer_id IS NULL),c AS (SELECT c.id,c.category_name,CASE WHEN c.category_type IN (1,2) THEN c.category_type END AS category_type
         FROM category c JOIN akunkeuangan ak ON ak.id=c.id_akuntransaksi JOIN users u ON u.id=ak.id_user
         WHERE c.archived_at IS NULL AND ").push(OWNED).push_bind(email).push("),r AS (SELECT c.id AS category_id,c.category_name,
         COALESCE(c.category_type,CASE WHEN t.jenis IN (1,2) THEN t.jenis END)::int AS direction,
@@ -26,7 +26,7 @@ fn push_valid(sql: &mut QueryBuilder<'_, Postgres>, direction: Option<i64>) {
     }
 }
 
-fn amount(row: &PgRow, index: usize) -> Result<Value> {
+pub(super) fn amount(row: &PgRow, index: usize) -> Result<Value> {
     Ok(json_shape::fmt_decimal(Some(row.try_get(index)?)))
 }
 
@@ -50,7 +50,7 @@ fn buckets(start: Date, end: Date) -> Result<(&'static str, Vec<Date>)> {
 }
 
 /// Every transaction from `from` until `to`, without other filters.
-fn between(from: Date, to: Option<Date>) -> Result<ListQuery> {
+pub(super) fn between(from: Date, to: Option<Date>) -> Result<ListQuery> {
     let all = ListQuery::parse_report(&Default::default()).map_err(anyhow::Error::msg)?;
     Ok(ListQuery { date_from: Some(from.to_string()), date_to: to.map(|day| day.to_string()), ..all })
 }

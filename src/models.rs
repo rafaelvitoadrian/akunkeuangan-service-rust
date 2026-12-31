@@ -270,5 +270,42 @@ pub struct AkunKeuanganRequest {
 /// (bukan DTO terpisah) — jadi request dan response bentuknya sama.
 pub type TransaksiKeuanganRequest = TransaksiKeuanganPo;
 
+/// POST /api/v1/transfer: move money between two accounts of the same user.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct TransferRequest {
+    /// Chosen by the client, so that a repeated request is refused with 409.
+    #[serde(rename = "requestId", default, deserialize_with = "js::optional_string")]
+    pub request_id: Option<String>,
+    #[serde(rename = "fromAccount", default, deserialize_with = "js::optional_long")]
+    pub from_account: Option<i64>,
+    #[serde(rename = "toAccount", default, deserialize_with = "js::optional_long")]
+    pub to_account: Option<i64>,
+    #[serde(default, with = "js::exact_decimal")]
+    pub nominal: Option<Decimal>,
+    /// Extra cost for the sending account, stored as an ordinary expense.
+    #[serde(default, with = "js::exact_decimal")]
+    pub fee: Option<Decimal>,
+    #[serde(default, deserialize_with = "js::optional_string")]
+    pub description: Option<String>,
+    #[serde(default, with = "js::timestamp_json_format", rename = "transactionDate")]
+    pub transaction_date: Option<Timestamp>,
+}
+
+/// POST/PUT /api/v1/budget. Without a category the budget covers every expense.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct BudgetRequest {
+    #[serde(default, deserialize_with = "js::long_default")]
+    pub id: i64,
+    #[serde(rename = "idAkun", default, deserialize_with = "js::optional_long")]
+    pub id_akun: Option<i64>,
+    #[serde(default, deserialize_with = "js::optional_long")]
+    pub category_id: Option<i64>,
+    /// `month` (default) or `week`.
+    #[serde(default, deserialize_with = "js::optional_string")]
+    pub period: Option<String>,
+    #[serde(default, with = "js::exact_decimal")]
+    pub amount: Option<Decimal>,
+}
+
 /// Request CategoryController menerima CategoryPO langsung.
 pub type CategoryRequest = CategoryPo;

@@ -148,6 +148,53 @@ Satu permintaan untuk layar beranda; `date_to` opsional (bawaan: hari ini).
   minggu ini dengan minggu lalu.
 - `week` dimulai hari Senin. Aturan arah dan `invalid` sama dengan laporan.
 
+## Transfer antar kantong
+
+`POST /api/v1/transfer` memindahkan uang antara dua kantong milik pengguna yang
+sama. Perlu izin Transaction tingkat Initiate.
+
+```json
+{"requestId":"6f1c…-uuid","fromAccount":1,"toAccount":2,"nominal":500000,
+ "fee":2500,"description":"opsional","transactionDate":"2026-12-31T10:00:00"}
+```
+
+- Responsnya `{"id","from","to","fee"}`: satu pengeluaran di kantong asal dan satu
+  pemasukan di kantong tujuan. Saldo keduanya langsung berubah.
+- Kedua sisi **tidak dihitung** dalam laporan, ringkasan beranda, anggaran, dan
+  `summary` daftar transaksi. Biaya (`fee`, opsional) dicatat sebagai pengeluaran
+  biasa, jadi tetap dihitung.
+- `requestId` dibuat aplikasi sekali per formulir. Mengirimnya lagi menghasilkan
+  409, sehingga percobaan ulang tidak mencatat transfer dua kali.
+- Di daftar dan detail, kedua sisi membawa
+  `"transfer":{"id":"…","account":{"id":2,"name":"Tabungan"}}` dengan kantong
+  lawannya. Transaksi lain tidak punya field ini.
+- Transfer tidak bisa diedit (409). Menghapus salah satu sisi menghapus keduanya;
+  biayanya dihapus terpisah.
+
+## Anggaran
+
+Batas pengeluaran per kategori, atau seluruh pengeluaran kantong bila
+`category_id` kosong. Pengguna hanya membaca anggaran kantongnya sendiri; menulis
+perlu izin Transaction tingkat Initiate.
+
+| Method | Path | Isi |
+| --- | --- | --- |
+| `GET` | `/api/v1/budget?idAkun=1&date=2026-12-31` | Semua anggaran untuk periode yang memuat `date` (default hari ini) |
+| `POST` | `/api/v1/budget` | `{"idAkun":1,"category_id":12,"period":"month","amount":1500000}` |
+| `PUT` | `/api/v1/budget` | Sama, ditambah `id` |
+| `DELETE` | `/api/v1/budget/{id}` | `true` |
+
+`period` bernilai `month` atau `week` (Senin–Minggu). Satu kategori hanya boleh
+punya satu anggaran per jenis periode; yang kedua ditolak dengan 409. Kategori
+harus kategori pengeluaran milik kantong itu. Menghapus kategori mengakhiri
+anggarannya.
+
+Setiap baris berisi `spent`, `remaining` (negatif bila lewat batas),
+`daily_average`, `projected`, dan `recommended_daily`. `projected` meneruskan
+rata-rata harian sampai akhir periode, jadi pada hari-hari awal angkanya masih
+kasar. `recommended_daily` membagi sisa anggaran dengan `days_left`, termasuk
+hari ini.
+
 ## Pemakaian untuk aplikasi Android (`ifintrack-android/flutter_app`)
 
 | Layar | Permintaan |
