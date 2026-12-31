@@ -51,6 +51,12 @@
 - Faster login and permission check on a distant database: 3 instead of 12-13
   database round trips each. Pooled connections are checked only after 5 idle
   seconds, and 3 instead of 1 stay open.
+- `POST /api/v1/transfer` moves money between two accounts of the user. Transfers
+  change both balances and are left out of reports, summaries and budgets.
+- `/api/v1/budget` stores weekly or monthly spending limits per account or
+  category and returns what was spent, what is left and a projection. Migration
+  `202612310001` adds the `budget` table and `transaksikeuangan.transfer_id`;
+  images without it refuse to start on a migrated database, so back up first.
 
 ## 1.0.1 - Unreleased
 

@@ -104,6 +104,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/transaksikeuangan/detail",
             get(api::routes::tk_detail),
         )
+        .route("/api/v1/transfer", post(api::routes::transfer))
+        .route(
+            "/api/v1/budget",
+            get(api::routes::budget_lists).post(api::routes::budget_write).put(api::routes::budget_write),
+        )
+        .route("/api/v1/budget/:id", axum::routing::delete(api::routes::archive))
         // IntegrationController — TERNYATA protected (pola /* butuh segmen)
         .route("/api/v1/integration", get(api::routes::integration_check))
         // AuditController

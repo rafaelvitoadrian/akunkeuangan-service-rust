@@ -3,12 +3,12 @@
 use super::*;
 use jiff::{civil::Date, Span};
 
-/// `r`: one row per matching transaction. A valid category type decides the
+/// `r`: one row per matching transaction, without transfers between accounts. A valid category type decides the
 /// direction; `valid` marks rows whose amount and `jenis` can be totalled.
-fn source<'a>(account: i64, email: &'a str, query: &'a ListQuery) -> QueryBuilder<'a, Postgres> {
+pub(super) fn source<'a>(account: i64, email: &'a str, query: &'a ListQuery) -> QueryBuilder<'a, Postgres> {
     let mut sql = QueryBuilder::new("WITH t AS (SELECT tk.category_id,tk.jenis,tk.nominal,tk.transaksi_date");
     push_transaction_filter(&mut sql, account, email, query);
-    sql.push("),c AS (SELECT c.id,c.category_name,CASE WHEN c.category_type IN (1,2) THEN c.category_type END AS category_type
+    sql.push(" AND tk.transfer_id IS NULL),c AS (SELECT c.id,c.category_name,CASE WHEN c.category_type IN (1,2) THEN c.category_type END AS category_type
         FROM category c JOIN akunkeuangan ak ON ak.id=c.id_akuntransaksi JOIN users u ON u.id=ak.id_user
         WHERE c.archived_at IS NULL AND ").push(OWNED).push_bind(email).push("),r AS (SELECT c.id AS category_id,c.category_name,
         COALESCE(c.category_type,CASE WHEN t.jenis IN (1,2) THEN t.jenis END)::int AS direction,
@@ -26,7 +26,7 @@ fn push_valid(sql: &mut QueryBuilder<'_, Postgres>, direction: Option<i64>) {
     }
 }
 
-fn amount(row: &PgRow, index: usize) -> Result<Value> {
+pub(super) fn amount(row: &PgRow, index: usize) -> Result<Value> {
     Ok(json_shape::fmt_decimal(Some(row.try_get(index)?)))
 }
 
@@ -50,26 +50,33 @@ fn buckets(start: Date, end: Date) -> Result<(&'static str, Vec<Date>)> {
 }
 
 /// Every transaction from `from` until `to`, without other filters.
-fn between(from: Date, to: Option<Date>) -> Result<ListQuery> {
+pub(super) fn between(from: Date, to: Option<Date>) -> Result<ListQuery> {
     let all = ListQuery::parse_report(&Default::default()).map_err(anyhow::Error::msg)?;
     Ok(ListQuery { date_from: Some(from.to_string()), date_to: to.map(|day| day.to_string()), ..all })
 }
 
-/// Balance at the start and at the end of the range: today's balance minus every
-/// later transaction. It counts by `jenis`, exactly as the account's `saldo` does.
-async fn balances(conn: &mut PgConnection, account: i64, email: &str, start: Date, end: Date) -> Result<(Value, Value)> {
+/// Balances at the start of `start` and at the end of every chart point, and the
+/// money moved in from other accounts minus the money moved out: today's balance
+/// minus every later transaction. It counts by `jenis`, exactly as the account's
+/// `saldo` does, and includes transfers, which income and expense leave out.
+async fn balances(conn: &mut PgConnection, account: i64, email: &str, start: Date, end: Date, points: &[Date]) -> Result<(Vec<Value>, Value)> {
     let after = between(start, None)?;
-    let mut sql = QueryBuilder::new("WITH t AS (SELECT CASE tk.jenis WHEN 1 THEN tk.nominal WHEN 2 THEN -tk.nominal END AS amount,
+    let next = end.checked_add(Span::new().days(1)).unwrap_or(end);
+    // Everything from one of these days on is taken off the balance again.
+    let bounds: Vec<String> = std::iter::once(start).chain(points.iter().skip(1).copied()).chain([next]).map(|day| day.to_string()).collect();
+    let mut sql = QueryBuilder::new("WITH t AS (SELECT CASE tk.jenis WHEN 1 THEN tk.nominal WHEN 2 THEN -tk.nominal END AS amount,tk.transfer_id,
         ((tk.transaksi_date AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'UTC')::date AS day");
     push_transaction_filter(&mut sql, account, email, &after);
-    sql.push(format!("),b AS (SELECT {BALANCE} AS saldo FROM akunkeuangan WHERE akunkeuangan.id=")).push_bind(account)
+    sql.push(format!("),d AS MATERIALIZED (SELECT day,SUM(amount) AS amount,SUM(amount) FILTER (WHERE transfer_id IS NOT NULL) AS moved FROM t GROUP BY day),
+        b AS (SELECT {BALANCE} AS saldo FROM akunkeuangan WHERE akunkeuangan.id=")).push_bind(account)
         .push(" AND EXISTS(SELECT 1 FROM akunkeuangan ak JOIN users u ON u.id=ak.id_user WHERE ak.id=akunkeuangan.id AND ")
         .push(OWNED).push_bind(email).push("))
-        SELECT (SELECT saldo-(SELECT COALESCE(SUM(amount),0) FROM t) FROM b)::text,
-        (SELECT saldo-(SELECT COALESCE(SUM(amount),0) FROM t WHERE day>").push_bind(end.to_string()).push("::text::date) FROM b)::text");
-    let row = sql.build().fetch_one(conn).await?;
-    let value = |index| -> Result<Value> { Ok(json_shape::fmt_decimal(row.try_get::<Option<&str>, _>(index)?)) };
-    Ok((value(0)?, value(1)?))
+        SELECT ((SELECT saldo FROM b)-COALESCE((SELECT SUM(d.amount) FROM d WHERE d.day>=p.day::date),0))::text,
+        COALESCE((SELECT SUM(d.moved) FROM d WHERE d.day<").push_bind(next.to_string()).push("::text::date),0)::text
+        FROM UNNEST(").push_bind(bounds).push("::text[]) WITH ORDINALITY p(day,n) ORDER BY p.n");
+    let rows = sql.build().fetch_all(conn).await?;
+    let balances = rows.iter().map(|row| Ok(json_shape::fmt_decimal(row.try_get::<Option<&str>, _>(0)?))).collect::<Result<Vec<_>>>()?;
+    Ok((balances, amount(&rows[0], 1)?))
 }
 
 /// What the home screen shows, in one answer: a daily series that starts three
@@ -164,6 +171,7 @@ pub(super) async fn load(conn: &mut PgConnection, account: i64, email: &str, que
     }).collect::<Result<Vec<_>>>()?;
 
     let (mut interval, mut points, mut days) = (Value::Null, Vec::new(), 0);
+    let (mut balance, mut moved) = (Vec::new(), Value::Null);
     if let (Some(start), Some(end)) = (start, end) {
         let (unit, dates) = buckets(start, end)?;
         let mut sql = source(account, email, &filter);
@@ -176,19 +184,18 @@ pub(super) async fn load(conn: &mut PgConnection, account: i64, email: &str, que
         for row in sql.build().fetch_all(&mut *conn).await? {
             sums.insert(row.try_get::<String, _>(0)?, (amount(&row, 1)?, amount(&row, 2)?));
         }
+        // A balance only makes sense for all transactions of the account.
+        if direction.is_none() && query.category_id.is_none() {
+            (balance, moved) = balances(conn, account, email, start, end, &dates).await?;
+        }
         // Periods without transactions are part of the chart.
-        points = dates.iter().map(|date| {
+        points = dates.iter().enumerate().map(|(index, date)| {
             let (income, expense) = sums.remove(&date.to_string()).unwrap_or((json!(0), json!(0)));
-            json!({"date": date.to_string(), "income": income, "expense": expense})
+            json!({"date": date.to_string(), "income": income, "expense": expense, "balance": balance.get(index + 1)})
         }).collect();
         interval = json!(unit);
         days = start.until(end)?.get_days() + 1;
     }
-    // A balance only makes sense for all transactions of the account.
-    let (opening, closing) = match (start, end) {
-        (Some(start), Some(end)) if direction.is_none() && query.category_id.is_none() => balances(conn, account, email, start, end).await?,
-        _ => (Value::Null, Value::Null),
-    };
     Ok(json!({
         "date_from": start.map(|v| v.to_string()),
         "date_to": end.map(|v| v.to_string()),
@@ -197,8 +204,9 @@ pub(super) async fn load(conn: &mut PgConnection, account: i64, email: &str, que
         "income": amount(&totals, 0)?,
         "expense": amount(&totals, 1)?,
         "net": amount(&totals, 2)?,
-        "opening_balance": opening,
-        "closing_balance": closing,
+        "opening_balance": balance.first(),
+        "closing_balance": balance.last(),
+        "transfer_net": moved,
         "previous_three_month_average": {"income": average(true, None, 1), "expense": average(true, None, 2)},
         "categories": categories,
         "interval": interval,

@@ -7,6 +7,8 @@ use super::finance::{Change, Rejected};
 use super::list_query::{self, ListQuery};
 #[path = "postgres_finance.rs"]
 mod finance;
+#[path = "postgres_budget.rs"]
+mod budget;
 #[path = "postgres_report.rs"]
 mod report;
 #[path = "postgres_role.rs"]
@@ -230,7 +232,8 @@ impl PostgresRepo {
             ("USERS", format!("{USER_COLS},{LC_COLS},session_version")),
             ("AKUNKEUANGAN", format!("{AKUN_COLS},{LC_COLS}")),
             ("CATEGORY", format!("{CATEGORY_COLS},ID_AKUNTRANSAKSI,archived_at")),
-            ("TRANSAKSIKEUANGAN", format!("{TK_COLS},CATEGORY_ID,archived_at")),
+            ("TRANSAKSIKEUANGAN", format!("{TK_COLS},CATEGORY_ID,archived_at,transfer_id")),
+            ("BUDGET", "ID,ID_AKUNTRANSAKSI,CATEGORY_ID,PERIOD,AMOUNT,CREATEDDATE,UPDATEDDATE,ARCHIVED_AT".into()),
             ("SYSTEMPROP", "PROPNAME,PROPVALUE".into()),
             ("USERROLE", "ID,SHORTNAME,NAME,ACTIVATION_STATUS,INTERNAL".into()),
             ("PERMISSIONPROFILE", "ID,NAME,USER_ID,DEACTIVATION_DATE".into()),
@@ -390,6 +393,11 @@ const TK_COLS: &str = concat!(
     ",EXTERNALREFERENCE,INTERNALREFERENCE"
 );
 
+/// The transfer a transaction belongs to, with its other account. Requires the alias `tk`.
+const TRANSFER_COL: &str = "CASE WHEN tk.transfer_id IS NOT NULL THEN (SELECT json_build_object('id',tk.transfer_id,
+    'account',json_build_object('id',a.id,'name',a.name))::text FROM transaksikeuangan o JOIN akunkeuangan a ON a.id=o.id_akuntransaksi
+    WHERE o.transfer_id=tk.transfer_id AND o.id<>tk.id) END AS transfer";
+
 fn activation_name(id: i64) -> &'static str {
     match id {
         1 => "Active",
@@ -489,7 +497,7 @@ fn category_from_row(row: &PgRow, account: Option<Value>) -> Result<Value> {
     ))
 }
 fn transaksi_from_row(row: &PgRow, category: Option<Value>) -> Result<Value> {
-    Ok(json_shape::transaksi_json(
+    let mut value = json_shape::transaksi_json(
         row.try_get(0)?,
         text(row, 1)?.as_deref(),
         text(row, 2)?.as_deref(),
@@ -502,7 +510,12 @@ fn transaksi_from_row(row: &PgRow, category: Option<Value>) -> Result<Value> {
         text(row, 8)?.as_deref(),
         text(row, 9)?.as_deref(),
         text(row, 10)?.as_deref(),
-    ))
+    );
+    // Only transfers have this member, so other transactions keep the legacy shape.
+    if let Ok(Some(transfer)) = row.try_get::<Option<&str>, _>("transfer") {
+        value["transfer"] = serde_json::from_str(transfer)?;
+    }
+    Ok(value)
 }
 
 pub(super) async fn load_lifecycle(
@@ -564,7 +577,7 @@ struct TransactionList {
 }
 
 async fn load_transaction_list(conn: &mut PgConnection, account: i64, email: &str) -> Result<TransactionList> {
-    let rows = sqlx::query(&format!("SELECT {TK_COLS},CATEGORY_ID FROM TRANSAKSIKEUANGAN tk WHERE tk.archived_at IS NULL AND tk.ID_AKUNTRANSAKSI=$1 \
+    let rows = sqlx::query(&format!("SELECT {TK_COLS},CATEGORY_ID,{TRANSFER_COL} FROM TRANSAKSIKEUANGAN tk WHERE tk.archived_at IS NULL AND tk.ID_AKUNTRANSAKSI=$1 \
         AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND u.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND ak.IDENT_MASTER IS NULL AND ak.ID=$1 AND u.EMAIL=$2) ORDER BY tk.TRANSAKSI_DATE DESC"))
         .bind(account).bind(email).fetch_all(&mut *conn).await?;
     with_categories(conn, rows, email).await
@@ -576,8 +589,8 @@ async fn query_transaction_list(conn: &mut PgConnection, account: i64, email: &s
     -> Result<(TransactionList, serde_json::Map<String, Value>)> {
     let mut extra = serde_json::Map::new();
     if query.page.is_some() {
-        let mut sql = QueryBuilder::new("SELECT COUNT(*),COALESCE(SUM(tk.nominal) FILTER (WHERE tk.jenis=1),0)::text,\
-            COALESCE(SUM(tk.nominal) FILTER (WHERE tk.jenis=2),0)::text");
+        let mut sql = QueryBuilder::new("SELECT COUNT(*),COALESCE(SUM(tk.nominal) FILTER (WHERE tk.jenis=1 AND tk.transfer_id IS NULL),0)::text,\
+            COALESCE(SUM(tk.nominal) FILTER (WHERE tk.jenis=2 AND tk.transfer_id IS NULL),0)::text");
         push_transaction_filter(&mut sql, account, email, query);
         let row = sql.build().fetch_one(&mut *conn).await?;
         if let Some(pagination) = query.pagination(row.try_get(0)?) {
@@ -585,7 +598,7 @@ async fn query_transaction_list(conn: &mut PgConnection, account: i64, email: &s
         }
         extra.insert("summary".into(), list_query::summary(row.try_get(1)?, row.try_get(2)?));
     }
-    let mut sql = QueryBuilder::new(format!("SELECT {TK_COLS},CATEGORY_ID"));
+    let mut sql = QueryBuilder::new(format!("SELECT {TK_COLS},CATEGORY_ID,{TRANSFER_COL}"));
     push_transaction_filter(&mut sql, account, email, query);
     let column = match query.sort_by {
         "nominal" => "tk.nominal",
@@ -1517,6 +1530,15 @@ impl Repository for PostgresRepo {
             Ok(value)
         })
     }
+    fn budgets<'a>(&'a self, id_akun: i64, email: &'a str, query: &'a ListQuery) -> BoxFut<'a, Vec<Value>> {
+        Box::pin(async move {
+            let date = match &query.date_to { Some(day) => day.parse()?, None => crate::util::app_now().date() };
+            let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+            let value = budget::list(&mut tx, id_akun, email, date).await?;
+            tx.commit().await?;
+            Ok(value)
+        })
+    }
     fn fetch_transaksi_detail<'a>(
         &'a self,
         id_akun: i64,
@@ -1525,7 +1547,7 @@ impl Repository for PostgresRepo {
     ) -> BoxFut<'a, Option<Value>> {
         Box::pin(async move {
             let mut conn = self.pool.acquire().await?;
-            let Some(row) = sqlx::query(&format!("SELECT {TK_COLS} FROM TRANSAKSIKEUANGAN tk WHERE tk.archived_at IS NULL AND tk.ID=$1 AND tk.ID_AKUNTRANSAKSI=$2 \
+            let Some(row) = sqlx::query(&format!("SELECT {TK_COLS},{TRANSFER_COL} FROM TRANSAKSIKEUANGAN tk WHERE tk.archived_at IS NULL AND tk.ID=$1 AND tk.ID_AKUNTRANSAKSI=$2 \
                 AND EXISTS(SELECT 1 FROM AKUNKEUANGAN ak,USERS u WHERE u.ID=ak.ID_USER AND u.ident_master IS NULL AND ak.ident_revisionstate IS DISTINCT FROM 6 AND ak.IDENT_MASTER IS NULL AND ak.ID=$2 AND u.EMAIL=$3)"))
                 .bind(id_tk).bind(id_akun).bind(email).fetch_optional(&mut *conn).await? else { return Ok(None); };
             Ok(Some(transaksi_from_row(

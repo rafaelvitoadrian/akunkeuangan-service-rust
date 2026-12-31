@@ -602,6 +602,49 @@ pub async fn tk_overview(
     }
 }
 
+/// GET /api/v1/budget?idAkun= → {"IdAkun": <long>, "data": [...]}
+/// Optional: date, any day of the week and month to look at. See docs/LIST-QUERY.md.
+pub async fn budget_lists(
+    Query(params): Query<HashMap<String, String>>,
+    State(state): State<S>,
+    Extension(user): Extension<AuthUser>,
+) -> Response {
+    const PATH: &str = "/api/v1/budget";
+    let Some(id_akun) = params.get("idAkun").and_then(|raw| raw.parse::<i64>().ok()) else {
+        return errors::invalid_parameter(PATH, "idAkun must be an integer");
+    };
+    let date = params.get("date").map(|day| ("date_to".to_string(), day.clone())).into_iter().collect();
+    let query = match ListQuery::parse_report(&date) {
+        Ok(query) => query,
+        Err(message) => return errors::invalid_parameter(PATH, &message.replace("date_to", "date")),
+    };
+    match state.repo.budgets(id_akun, &user.0, &query).await {
+        Ok(budgets) => Json(json!({ "data": budgets, "IdAkun": id_akun })).into_response(),
+        Err(error) => {
+            errors::log_failure(&error);
+            errors::whitelabel_error(StatusCode::INTERNAL_SERVER_ERROR, PATH)
+        },
+    }
+}
+
+/// POST creates and PUT changes a budget; two budgets for the same category and period → 409.
+pub async fn budget_write(State(state): State<S>, Extension(actor): Extension<AuthUser>, method: axum::http::Method, body: String) -> Response {
+    const PATH: &str = "/api/v1/budget";
+    match crate::util::jackson_serde::parse_request(&body) {
+        Ok(budget) => finance(&state, &actor, Change::Budget(budget, method == axum::http::Method::POST), PATH).await,
+        Err(_) => errors::whitelabel_error(StatusCode::BAD_REQUEST, PATH),
+    }
+}
+
+/// POST /api/v1/transfer → {"id", "from", "to", "fee"}: the stored transactions
+pub async fn transfer(State(state): State<S>, Extension(actor): Extension<AuthUser>, body: String) -> Response {
+    const PATH: &str = "/api/v1/transfer";
+    match crate::util::jackson_serde::parse_request(&body) {
+        Ok(transfer) => finance(&state, &actor, Change::Transfer(transfer), PATH).await,
+        Err(_) => errors::whitelabel_error(StatusCode::BAD_REQUEST, PATH),
+    }
+}
+
 /// GET /api/v1/transaksikeuangan/detail?idAkun=&idTk= → {"IdAkun":..., "data": TransaksiPO}
 pub async fn tk_detail(
     Query(params): Query<HashMap<String, String>>,
@@ -808,7 +851,8 @@ async fn finance(state: &S, actor: &AuthUser, change: Change, path: &str) -> Res
     let function = match change {
         Change::ArchiveAccount(_) => "AkunKeuangan",
         Change::Category(..) | Change::ArchiveCategory(_) => "Category",
-        Change::Transaction(..) | Change::ArchiveTransaction(_) => "Transaction",
+        Change::Transaction(..) | Change::ArchiveTransaction(_) | Change::Transfer(_)
+        | Change::Budget(..) | Change::ArchiveBudget(_) => "Transaction",
     };
     if let Some(denied) = deny_change(state, actor, function, path).await { return denied; }
     match state.repo.finance_change(&actor.0, change).await {
@@ -829,6 +873,7 @@ pub async fn archive(
         "/api/v1/akunkeuangan/:id" => Change::ArchiveAccount(id),
         "/api/v1/category/:id" => Change::ArchiveCategory(id),
         "/api/v1/transaksikeuangan/:id" => Change::ArchiveTransaction(id),
+        "/api/v1/budget/:id" => Change::ArchiveBudget(id),
         _ => return errors::whitelabel_error(StatusCode::NOT_FOUND, uri.path()),
     };
     finance(&state, &actor, change, uri.path()).await

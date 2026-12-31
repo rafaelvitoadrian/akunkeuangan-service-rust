@@ -11,13 +11,14 @@ pub(in crate::db) const UPDATED: &str = "UPDATED";
 pub(in crate::db) const DELETED: &str = "DELETED";
 
 #[derive(Clone, Copy)]
-pub(in crate::db) enum Kind { Account, Category, Transaction, User, Role, Profile }
+pub(in crate::db) enum Kind { Account, Category, Transaction, Budget, User, Role, Profile }
 impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Account => "AkunKeuangan",
             Kind::Category => "Category",
             Kind::Transaction => "TransaksiKeuangan",
+            Kind::Budget => "Budget",
             Kind::User => "User",
             Kind::Role => "UserRole",
             Kind::Profile => "PermissionProfile",
@@ -133,6 +134,17 @@ async fn snapshot(conn: &mut PgConnection, kind: Kind, id: i64) -> Result<Snapsh
                 identifier: describe("TransaksiKeuanganPO", id, &[("name", name), ("description", description),
                     ("idAkunKeuangan", text(&row, 5)?), ("category", text(&row, 6)?), ("jenis", direction),
                     ("nominal", amount), ("transactionDate", date), ("internalreference", text(&row, 7)?)]),
+                ..Default::default()
+            }
+        }
+        Kind::Budget => {
+            let row = sqlx::query("SELECT period,amount::text,id_akuntransaksi::text,category_id::text FROM budget WHERE id=$1")
+                .bind(id).fetch_one(conn).await?;
+            let (period, amount, category) = (text(&row, 0)?, text(&row, 1)?, text(&row, 3)?);
+            Snapshot {
+                data: properties(vec![("period", json!(period)), ("amount", json!(amount)), ("category", json!(category))]),
+                identifier: describe("Budget", id, &[("period", period), ("amount", amount),
+                    ("idAkunKeuangan", text(&row, 2)?), ("category", category)]),
                 ..Default::default()
             }
         }
