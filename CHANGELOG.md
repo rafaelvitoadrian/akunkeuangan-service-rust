@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Behavior change: `nominal` must be above 0 when a transaction is created or
+  updated; other values return 400. `jenis` decides the direction.
+- Login attempts are limited per client and username, with growing delays of 5 to
+  60 seconds after five attempts. `AKUN_GATEWAY_SECRET` lets the website gateway
+  pass on the visitor's address. See docs/RAILWAY.md.
 - Optional export of metrics and warnings to Grafana over OTLP, off unless
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set. A slow or unreachable Grafana does not
   affect requests. See docs/GRAFANA.md for the settings and a dashboard.

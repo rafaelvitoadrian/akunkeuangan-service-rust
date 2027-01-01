@@ -65,6 +65,8 @@ services:
       REQUIRE_CURRENT_PASSWORD: ${REQUIRE_CURRENT_PASSWORD:-false}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       LOGIN_CLIENT_IP_HEADER: ${LOGIN_CLIENT_IP_HEADER:-}
+      # Same value as in Cloudflare Pages, see docs/RAILWAY.md: openssl rand -hex 32
+      AKUN_GATEWAY_SECRET: ${AKUN_GATEWAY_SECRET:-}
       # Optional: metrics and warnings to Grafana, see docs/GRAFANA.md. Empty = off.
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}

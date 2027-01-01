@@ -777,6 +777,26 @@ async fn create_akun_generates_account_number_and_forces_saldo_zero() {
     assert_eq!(v["id"], v["ident"]);
 }
 
+/// The direction comes from `jenis`, so an amount is always above zero.
+#[tokio::test]
+async fn transaction_amounts_must_be_positive() {
+    let h = Harness::new();
+    let send = |method: &'static str, nominal: &str| h.send(Request::builder().method(method).uri("/api/v1/transaksikeuangan")
+        .header(header::AUTHORIZATION, format!("Bearer {}", h.token()))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(format!(r#"{{"id":{},"name":"tes","idAkunKeuangan":1,"jenis":2,"nominal":{nominal}}}"#,
+            if method == "POST" { 0 } else { 1 }))).unwrap());
+    assert_eq!(send("POST", "5000").await.0, StatusCode::OK);
+    for method in ["POST", "PUT"] {
+        for bad in ["-5000", "0", "-0.01", "0.00", r#""-5000""#, r#""0""#, "-1e3"] {
+            assert_eq!(send(method, bad).await.0, StatusCode::BAD_REQUEST, "{method} {bad}");
+        }
+        for good in ["0.01", "150000.50", r#""150.5""#] {
+            assert_eq!(send(method, good).await.0, StatusCode::OK, "{method} {good}");
+        }
+    }
+}
+
 /// internalreference: "STMT" + yyMMddHHmmss + "_" + 8 + "_" + 8 = 34 char
 #[tokio::test]
 async fn create_transaksi_generates_internal_reference() {

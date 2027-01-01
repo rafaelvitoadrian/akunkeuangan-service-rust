@@ -38,6 +38,7 @@ jiff = { version = "0.2", features = ["serde"] }
 
 # JWT HS512 — meniru io.jsonwebtoken (jjwt 0.9.0)
 jsonwebtoken = "9"
+subtle = "2"       # constant-time comparison of the gateway secret
 sha2 = "0.10"      # SHA-256 (PasswordHelper) & SHA-1 via sha1
 sha1 = "0.10"      # SHA-1 (PasswordHashUtil, login lama)
 hex = "0.4"

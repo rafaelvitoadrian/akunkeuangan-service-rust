@@ -21,6 +21,11 @@ use serde_json::Value;
 #[derive(Debug,Clone)]
 pub struct ExactDecimal(serde_json::Number);
 
+impl ExactDecimal {
+    /// Amounts of money are always above zero; the type or direction is a separate
+    /// field. At most 38 digits are accepted, so f64 cannot round the sign away.
+    pub fn is_positive(&self)->bool {self.to_string().parse::<f64>().is_ok_and(|v|v>0.0)}
+}
 impl std::fmt::Display for ExactDecimal {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {self.0.fmt(f)}
 }
