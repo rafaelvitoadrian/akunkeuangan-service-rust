@@ -65,7 +65,7 @@ pub async fn authenticate(
 
 /// Run the handler as one audit event.
 async fn run(req: Request, next: Next, actor: Option<String>) -> Response {
-    let remote_host = super::login_limit::proxy_address(req.headers())
+    let remote_host = super::login_limit::client_address(req.headers())
         .or_else(|| req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|v| v.0.ip().to_canonical()));
     let origin = crate::audit::Origin {
         id: req.extensions().get::<RequestId>().map(|v| v.0.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),

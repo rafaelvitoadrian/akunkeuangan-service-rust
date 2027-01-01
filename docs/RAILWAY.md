@@ -29,6 +29,7 @@ Deployment berjalan bergantian agar run lama tidak menimpa run baru.
 | `APP_UTC_OFFSET_MINUTES` | `420` (sesuai default aplikasi) |
 | `RUST_LOG` | `info` |
 | `JWT_SIGNING_KEY` | minimal 64 karakter acak; lihat "Sesi login dan replica" |
+| `AKUN_GATEWAY_SECRET` | minimal 32 karakter acak; lihat "Batas percobaan login" |
 | `CORS_ALLOWED_ORIGINS` | opsional: origin frontend, dipisahkan koma tanpa trailing slash |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | opsional: pemantauan di Grafana, lihat [GRAFANA.md](GRAFANA.md) |
 
@@ -138,6 +139,36 @@ openssl rand -hex 64
 - Setelah kunci terpasang, `numReplicas` di `railway.toml` boleh dinaikkan.
   Setiap replica memakai maksimal 15 koneksi database dan menghitung batas
   percobaan login sendiri-sendiri.
+
+### Batas percobaan login
+
+Percobaan login dihitung per pengunjung. Setelah lima kali untuk satu username,
+pengunjung itu menunggu 5 sampai 60 detik di antara percobaan; pengunjung lain
+tidak ikut tertahan, dan password yang benar menghapus jedanya. Batas lainnya per
+menit: 30 per pengunjung, 100 per username, dan 600 untuk seluruh service.
+
+Alamat pengunjung diambil dari sumber pertama yang tersedia:
+
+1. Gateway website, bila `AKUN_GATEWAY_SECRET` cocok.
+2. Header pada `LOGIN_CLIENT_IP_HEADER`.
+3. Alamat koneksi, kecuali alamat privat. Alamat privat berarti reverse proxy
+   sendiri; tanpa sumber 1 atau 2, semua pengguna berbagi 10 percobaan per
+   username per menit.
+
+Tanpa `AKUN_GATEWAY_SECRET`, semua pengunjung website tampak sebagai satu alamat.
+Buat satu nilai, lalu simpan nilai yang sama di dua tempat:
+
+```sh
+openssl rand -hex 32
+```
+
+1. Service API di Railway: **Variables → `AKUN_GATEWAY_SECRET`**. Pada Docker, isi
+   `.env` lalu jalankan `docker compose up -d`.
+2. Cloudflare: **Workers & Pages → project website → Settings → Variables and
+   Secrets → Add**, jenis **Secret**, nama `AKUN_GATEWAY_SECRET`, lalu deploy ulang.
+
+Gateway hanya mengirimnya ke alamat backend bawaannya (`AKUN_API_HOST`). Nilai yang
+kurang dari 32 karakter diabaikan, dengan peringatan di log.
 
 Tinjau [SECURITY.md](../SECURITY.md) sebelum membuka API ke publik, termasuk DTO
 legacy yang mengandung field kredensial. File lokal pada container bersifat

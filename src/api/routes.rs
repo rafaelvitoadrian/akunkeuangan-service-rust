@@ -30,6 +30,7 @@ pub async fn login(
     State(state): State<S>,
     headers: HeaderMap,
     original: axum::extract::OriginalUri,
+    peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     form: Result<axum::Form<HashMap<String, String>>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     if let Ok(axum::Form(form)) = form {
@@ -49,7 +50,8 @@ pub async fn login(
     };
 
     // Both login versions use the same Argon2id store after migration.
-    if !super::login_limit::allow_from(&headers, email) {
+    let client = super::login_limit::client(&headers, peer.map(|v| v.0.0.ip()));
+    if !super::login_limit::allow_from(client, email) {
         tracing::warn!("login rejected: rate limited");
         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
     }
@@ -71,6 +73,7 @@ pub async fn login(
         tracing::warn!("login rejected: invalid credentials");
         return errors::login_invalid_credentials();
     };
+    super::login_limit::succeeded(client, email);
 
     // Never include login query parameters in a signed, readable token.
     let issuer = base_uri(&headers);
@@ -109,6 +112,7 @@ pub async fn loginv2(
     State(state): State<S>,
     headers: HeaderMap,
     original: axum::extract::OriginalUri,
+    peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     form: Result<axum::Form<HashMap<String, String>>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     if let Ok(axum::Form(form)) = form {
@@ -127,7 +131,8 @@ pub async fn loginv2(
         return errors::whitelabel_error(StatusCode::BAD_REQUEST, "/api/v1/user/loginv2");
     };
 
-    if !super::login_limit::allow_from(&headers, email) {
+    let client = super::login_limit::client(&headers, peer.map(|v| v.0.0.ip()));
+    if !super::login_limit::allow_from(client, email) {
         tracing::warn!("login rejected: rate limited");
         return errors::whitelabel_error(StatusCode::TOO_MANY_REQUESTS, original.0.path());
     }
@@ -146,6 +151,7 @@ pub async fn loginv2(
         // Berbeda dari /login: 400 + {"response": ...}
         return errors::loginv2_invalid_credentials();
     };
+    super::login_limit::succeeded(client, email);
 
     let issuer = base_uri(&headers);
     let audience = format!("{}{}", base_uri(&headers), original.0.path());
@@ -855,6 +861,10 @@ async fn finance(state: &S, actor: &AuthUser, change: Change, path: &str) -> Res
         | Change::Budget(..) | Change::ArchiveBudget(_) => "Transaction",
     };
     if let Some(denied) = deny_change(state, actor, function, path).await { return denied; }
+    // `jenis` decides the direction. Transfers and budgets apply the same rule themselves.
+    if matches!(&change, Change::Transaction(tk, _) if tk.nominal.as_ref().is_some_and(|v| !v.is_positive())) {
+        return errors::whitelabel_error(StatusCode::BAD_REQUEST, path);
+    }
     match state.repo.finance_change(&actor.0, change).await {
         Ok(value) => Json(value).into_response(),
         Err(e) => super::security::failure(e, path),

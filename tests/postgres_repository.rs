@@ -885,6 +885,38 @@ async fn balances_follow_transactions_without_counting_settled_ones_twice() {
     db.finish().await;
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn rejected_amounts_leave_the_balance_unchanged() {
+    let db = TestDb::new().await;
+    let repo = Arc::new(db.repo().await);
+    let pool = db.pool().await;
+    let email = "amount@example.test";
+    repo.bootstrap_user(email, "isolated-secret").await.unwrap();
+    let owner = repo.resolve_actor_ident(email).await.unwrap().unwrap();
+    let id = repo.create_akun_keuangan(account("amount", owner, 0, 1), email).await.unwrap()["id"].as_i64().unwrap();
+    let app = router(Arc::new(AppState { repo: repo.clone(), security_key: auth::SecurityKey::Test }));
+    let (token, tk, jm) = (signed(&repo, email).await, "/api/v1/transaksikeuangan", "application/json");
+    let body = |tx: i64, nominal: Value| json!({"id":tx,"name":"tes","jenis":2,"nominal":nominal,
+        "transactionDate":"2027-01-01T12:00:00","idAkunKeuangan":id,"category":null}).to_string();
+    let saved = send(&app, "POST", tk, Some(&token), &body(0, json!(1000)), jm).await;
+    assert_eq!(saved.0, StatusCode::OK);
+    let tx = saved.1["id"].as_i64().unwrap();
+    for (method, tx) in [("POST", 0), ("PUT", tx)] {
+        for bad in [json!(-5000), json!(0), json!("-5000"), json!(-0.5)] {
+            assert_eq!(send(&app, method, tk, Some(&token), &body(tx, bad.clone()), jm).await.0, StatusCode::BAD_REQUEST, "{method} {bad}");
+        }
+    }
+    assert_eq!(figures(&app, &token, id).await.0, -1000.0);
+    // A row stored before this rule can be corrected.
+    sqlx::query("UPDATE transaksikeuangan SET nominal=-5000 WHERE id=$1").bind(tx).execute(&pool).await.unwrap();
+    assert_eq!(send(&app, "PUT", tk, Some(&token), &body(tx, json!(-5000)), jm).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "PUT", tk, Some(&token), &body(tx, json!(1000.5)), jm).await.0, StatusCode::OK);
+    assert_eq!(figures(&app, &token, id).await.0, -1000.5);
+    pool.close().await;
+    db.finish().await;
+}
+
 /// Recalculate each report from the complete list, as the mobile client does.
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]

@@ -92,7 +92,8 @@ API tetap mengembalikannya sebagai teks.
 - Tabel `auditevent` dibuat oleh migrasi `202612290001`. Kegiatan sebelum migrasi
   itu tidak tercatat.
 - Di belakang proxy, `remoteHost` berisi alamat proxy kecuali
-  `LOGIN_CLIENT_IP_HEADER` diatur.
+  `LOGIN_CLIENT_IP_HEADER` diatur. Untuk website, alamat pengunjung dicatat bila
+  `AKUN_GATEWAY_SECRET` diatur; lihat [RAILWAY.md](RAILWAY.md#batas-percobaan-login).
 - Waktu mengikuti `APP_UTC_OFFSET_MINUTES`.
 - Catatan tidak dihapus otomatis dan memuat email serta data keuangan. Tentukan
   masa simpan, dan batasi akses ke kedua tabel ini di database.

@@ -59,7 +59,7 @@ pub(super) async fn list(conn: &mut PgConnection, account: i64, email: &str, dat
 /// The caller holds the lock on the account.
 pub(super) async fn save(conn: &mut PgConnection, account: i64, req: BudgetRequest, create: bool) -> Result<Value> {
     let period = req.period.as_deref().unwrap_or("month");
-    let limit = req.amount.map(|v| v.to_string()).filter(|v| positive(v)).ok_or(Rejected::Invalid)?;
+    let limit = req.amount.filter(|v| v.is_positive()).ok_or(Rejected::Invalid)?.to_string();
     ensure!(matches!(period, "week" | "month") && create == (req.id == 0), Rejected::Invalid);
     if let Some(category) = req.category_id {
         lock_child(conn, "category", category, account).await?;
@@ -85,11 +85,6 @@ pub(super) async fn archive(conn: &mut PgConnection, ids: Vec<i64>) -> Result<()
     sqlx::query("UPDATE budget SET archived_at=now() WHERE id=ANY($1)").bind(&ids).execute(&mut *conn).await?;
     let deleted: Vec<_> = ids.into_iter().map(|id| (audit::DELETED, id)).collect();
     audit::record(conn, audit::Kind::Budget, &deleted).await
-}
-
-/// JSON numbers already have at most 38 digits, so only the sign and zero matter here.
-pub(super) fn positive(value: &str) -> bool {
-    value.parse::<f64>().is_ok_and(|v| v > 0.0)
 }
 
 #[cfg(test)]

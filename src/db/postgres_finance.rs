@@ -60,14 +60,12 @@ async fn transfer(conn: &mut PgConnection, req: TransferRequest, from: i64, to: 
         None => uuid::Uuid::new_v4(),
     }
     .to_string();
-    let text = |value: &Option<crate::util::jackson_serde::ExactDecimal>| value.as_ref().map(|v| v.to_string());
-    let (amount, fee) = (text(&req.nominal), text(&req.fee));
-    let free = fee.as_ref().is_none_or(|v| v.parse() == Ok(0.0));
+    let free = req.fee.as_ref().is_none_or(|v| v.to_string().parse() == Ok(0.0));
     ensure!(
         from != to
             && req.transaction_date.is_some()
-            && amount.is_some_and(|v| budget::positive(&v))
-            && (free || fee.is_some_and(|v| budget::positive(&v))),
+            && req.nominal.as_ref().is_some_and(|v| v.is_positive())
+            && (free || req.fee.as_ref().is_some_and(|v| v.is_positive())),
         Rejected::Invalid
     );
     let mut names = HashMap::new();
