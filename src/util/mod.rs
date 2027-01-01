@@ -146,3 +146,4 @@ mod tests {
         assert_eq!(&r[25..26], "_");
     }
 }
+pub mod telemetry;

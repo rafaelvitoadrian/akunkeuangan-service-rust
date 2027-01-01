@@ -1,0 +1,988 @@
+{
+ "uid": "ifintrack-backend",
+ "title": "iFintrack Backend",
+ "description": "Kesehatan API iFintrack: lalu lintas, kecepatan, kegagalan, dan koneksi database.",
+ "tags": [
+  "ifintrack"
+ ],
+ "timezone": "browser",
+ "editable": true,
+ "schemaVersion": 39,
+ "version": 1,
+ "refresh": "1m",
+ "time": {
+  "from": "now-6h",
+  "to": "now"
+ },
+ "graphTooltip": 1,
+ "templating": {
+  "list": [
+   {
+    "name": "metrics",
+    "label": "Metrik",
+    "type": "datasource",
+    "query": "prometheus",
+    "current": {},
+    "hide": 0,
+    "refresh": 1,
+    "regex": "",
+    "multi": false,
+    "includeAll": false
+   },
+   {
+    "name": "logs",
+    "label": "Log",
+    "type": "datasource",
+    "query": "loki",
+    "current": {},
+    "hide": 0,
+    "refresh": 1,
+    "regex": "",
+    "multi": false,
+    "includeAll": false
+   },
+   {
+    "name": "instance",
+    "label": "Server",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${metrics}"
+    },
+    "query": {
+     "query": "label_values(process_uptime_seconds{job=\"akunkeuangan-service-rust\"}, instance)",
+     "refId": "A"
+    },
+    "definition": "",
+    "refresh": 2,
+    "includeAll": true,
+    "allValue": ".*",
+    "multi": true,
+    "current": {
+     "text": "All",
+     "value": "$__all"
+    },
+    "hide": 0,
+    "sort": 1
+   }
+  ]
+ },
+ "annotations": {
+  "list": []
+ },
+ "panels": [
+  {
+   "type": "stat",
+   "title": "Server aktif",
+   "description": "Jumlah server yang mengirim data dalam 3 menit terakhir.",
+   "gridPos": {
+    "x": 0,
+    "y": 0,
+    "w": 4,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "count(last_over_time(process_uptime_seconds{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[3m])) or vector(0)",
+     "legendFormat": "",
+     "instant": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "noValue": "Belum ada data",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "color": {
+      "mode": "thresholds"
+     },
+     "mappings": [],
+     "decimals": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "value",
+    "wideLayout": true
+   },
+   "id": 1
+  },
+  {
+   "type": "stat",
+   "title": "Permintaan per menit",
+   "description": "Rata-rata 5 menit terakhir.",
+   "gridPos": {
+    "x": 4,
+    "y": 0,
+    "w": 5,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(rate(http_server_request_duration_seconds_count{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[5m])) * 60",
+     "legendFormat": "",
+     "instant": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "noValue": "Belum ada data",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "text",
+        "value": null
+       }
+      ]
+     },
+     "color": {
+      "mode": "thresholds"
+     },
+     "mappings": [],
+     "decimals": 1
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "none",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "value",
+    "wideLayout": true
+   },
+   "id": 2
+  },
+  {
+   "type": "stat",
+   "title": "Gagal di server",
+   "description": "Bagian permintaan yang berakhir dengan kode 5xx dalam 5 menit terakhir.",
+   "gridPos": {
+    "x": 9,
+    "y": 0,
+    "w": 5,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(rate(http_server_responses_total{job=\"akunkeuangan-service-rust\",instance=~\"$instance\",outcome=\"server_error\"}[5m])) / (sum(rate(http_server_responses_total{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[5m])) > 0)",
+     "legendFormat": "",
+     "instant": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "noValue": "Tidak ada permintaan",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.01
+       },
+       {
+        "color": "red",
+        "value": 0.05
+       }
+      ]
+     },
+     "color": {
+      "mode": "thresholds"
+     },
+     "mappings": [],
+     "decimals": 1
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "value",
+    "wideLayout": true
+   },
+   "id": 3
+  },
+  {
+   "type": "stat",
+   "title": "Waktu jawab (p95)",
+   "description": "95% permintaan selesai lebih cepat dari ini, 5 menit terakhir.",
+   "gridPos": {
+    "x": 14,
+    "y": 0,
+    "w": 5,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[5m]))) > 0",
+     "legendFormat": "",
+     "instant": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "noValue": "Tidak ada permintaan",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "red",
+        "value": 3
+       }
+      ]
+     },
+     "color": {
+      "mode": "thresholds"
+     },
+     "mappings": [],
+     "decimals": 2
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "value",
+    "wideLayout": true
+   },
+   "id": 4
+  },
+  {
+   "type": "stat",
+   "title": "Koneksi database terpakai",
+   "description": "Dari jumlah koneksi yang tersedia. Mendekati 100% berarti permintaan mulai mengantre.",
+   "gridPos": {
+    "x": 19,
+    "y": 0,
+    "w": 5,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(db_client_connection_count{job=\"akunkeuangan-service-rust\",instance=~\"$instance\",db_client_connection_state=\"used\"}) / sum(db_client_connection_max{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"})",
+     "legendFormat": "",
+     "instant": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "noValue": "Belum ada data",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.7
+       },
+       {
+        "color": "red",
+        "value": 0.9
+       }
+      ]
+     },
+     "color": {
+      "mode": "thresholds"
+     },
+     "mappings": [],
+     "decimals": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "textMode": "value",
+    "wideLayout": true
+   },
+   "id": 5
+  },
+  {
+   "type": "timeseries",
+   "title": "Permintaan per menit menurut hasil",
+   "description": "",
+   "gridPos": {
+    "x": 0,
+    "y": 4,
+    "w": 12,
+    "h": 8
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(rate(http_server_responses_total{job=\"akunkeuangan-service-rust\",instance=~\"$instance\",outcome=\"success\"}[$__rate_interval])) * 60",
+     "legendFormat": "Berhasil",
+     "interval": "1m"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(rate(http_server_responses_total{job=\"akunkeuangan-service-rust\",instance=~\"$instance\",outcome=\"client_error\"}[$__rate_interval])) * 60",
+     "legendFormat": "Ditolak (4xx)",
+     "interval": "1m"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(rate(http_server_responses_total{job=\"akunkeuangan-service-rust\",instance=~\"$instance\",outcome=\"server_error\"}[$__rate_interval])) * 60",
+     "legendFormat": "Gagal (5xx)",
+     "interval": "1m"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "drawStyle": "bars",
+      "lineWidth": 0,
+      "fillOpacity": 80,
+      "showPoints": "never",
+      "spanNulls": false,
+      "lineInterpolation": "linear",
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      },
+      "barAlignment": 0
+     },
+     "color": {
+      "mode": "palette-classic"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Berhasil"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "blue"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Ditolak (4xx)"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "yellow"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Gagal (5xx)"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 6
+  },
+  {
+   "type": "timeseries",
+   "title": "Waktu jawab",
+   "description": "p50 adalah permintaan biasa, p95 dan p99 yang paling lambat.",
+   "gridPos": {
+    "x": 12,
+    "y": 4,
+    "w": 12,
+    "h": 8
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(http_server_request_duration_seconds_bucket{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[$__rate_interval])))",
+     "legendFormat": "p50",
+     "interval": "1m"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[$__rate_interval])))",
+     "legendFormat": "p95",
+     "interval": "1m"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "histogram_quantile(0.99, sum by (le) (rate(http_server_request_duration_seconds_bucket{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[$__rate_interval])))",
+     "legendFormat": "p99",
+     "interval": "1m"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "lineInterpolation": "linear",
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "barAlignment": 0
+     },
+     "color": {
+      "mode": "palette-classic"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p50"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "light-blue"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p95"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "blue"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p99"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "dark-blue"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 7
+  },
+  {
+   "type": "table",
+   "title": "Alamat API pada rentang ini",
+   "description": "Diurutkan dari yang paling lambat.",
+   "gridPos": {
+    "x": 0,
+    "y": 12,
+    "w": 14,
+    "h": 10
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "histogram_quantile(0.95, sum by (le, http_request_method, http_route) (rate(http_server_request_duration_seconds_bucket{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[$__range]))) >= 0",
+     "legendFormat": "",
+     "instant": true,
+     "format": "table"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum by (http_request_method, http_route) (increase(http_server_request_duration_seconds_count{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"}[$__range])) > 0",
+     "legendFormat": "",
+     "instant": true,
+     "format": "table"
+    }
+   ],
+   "transformations": [
+    {
+     "id": "merge",
+     "options": {}
+    },
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {
+       "Time": true
+      },
+      "renameByName": {
+       "http_request_method": "Metode",
+       "http_route": "Alamat",
+       "Value #A": "p95",
+       "Value #B": "Permintaan"
+      },
+      "indexByName": {
+       "http_request_method": 0,
+       "http_route": 1,
+       "Value #A": 2,
+       "Value #B": 3
+      }
+     }
+    },
+    {
+     "id": "sortBy",
+     "options": {
+      "sort": [
+       {
+        "field": "p95",
+        "desc": true
+       }
+      ]
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "-"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Metode"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.width",
+        "value": 90
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p95"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "s"
+       },
+       {
+        "id": "decimals",
+        "value": 2
+       },
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Permintaan"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "short"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "custom.width",
+        "value": 120
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm"
+   },
+   "id": 8
+  },
+  {
+   "type": "timeseries",
+   "title": "Koneksi database",
+   "description": "",
+   "gridPos": {
+    "x": 14,
+    "y": 12,
+    "w": 10,
+    "h": 10
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${metrics}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(db_client_connection_count{job=\"akunkeuangan-service-rust\",instance=~\"$instance\",db_client_connection_state=\"used\"})",
+     "legendFormat": "Terpakai",
+     "interval": "1m"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(db_client_connection_count{job=\"akunkeuangan-service-rust\",instance=~\"$instance\",db_client_connection_state=\"idle\"})",
+     "legendFormat": "Siap pakai",
+     "interval": "1m"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "${metrics}"
+     },
+     "expr": "sum(db_client_connection_max{job=\"akunkeuangan-service-rust\",instance=~\"$instance\"})",
+     "legendFormat": "Batas",
+     "interval": "1m"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "lineInterpolation": "linear",
+      "stacking": {
+       "mode": "none",
+       "group": "A"
+      },
+      "barAlignment": 0
+     },
+     "color": {
+      "mode": "palette-classic"
+     },
+     "decimals": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Terpakai"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "blue"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Siap pakai"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "light-blue"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "Batas"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 9
+  },
+  {
+   "type": "logs",
+   "title": "Peringatan dan kesalahan",
+   "description": "Baris dengan request_id yang sama ada di log server dan Audit Trail.",
+   "gridPos": {
+    "x": 0,
+    "y": 22,
+    "w": 24,
+    "h": 10
+   },
+   "datasource": {
+    "type": "loki",
+    "uid": "${logs}"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "loki",
+      "uid": "${logs}"
+     },
+     "expr": "{service_name=\"akunkeuangan-service-rust\"} | severity_text=~\"WARN|ERROR\" | line_format \"{{.method}} {{.path}}  {{.status}}  {{__line__}} {{.sqlstate}}\"",
+     "legendFormat": ""
+    }
+   ],
+   "options": {
+    "showTime": true,
+    "wrapLogMessage": true,
+    "sortOrder": "Descending",
+    "enableLogDetails": true,
+    "dedupStrategy": "none",
+    "showLabels": false,
+    "showCommonLabels": false,
+    "prettifyLogMessage": false
+   },
+   "id": 10
+  }
+ ]
+}

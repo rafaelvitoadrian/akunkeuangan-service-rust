@@ -1,4 +1,5 @@
 //! Native terminal + optional append-only file logging.
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use std::{fs::File, io::{self, Write}, sync::{Arc, Mutex}};
 
 #[derive(Clone)]
@@ -41,10 +42,20 @@ pub fn init() -> anyhow::Result<()> {
         Some(Arc::new(Mutex::new(open_log(path)?)))
     } else { None };
     let writer = LogWriter(file);
-    tracing_subscriber::fmt().with_ansi(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "info".into()))
-        .with_writer(move || writer.clone()).init();
+    // Grafana is optional: a problem there is reported here and changes nothing else.
+    let export = super::telemetry::start();
+    let (layer, problem) = match export {
+        Ok(layer) => (layer, None),
+        Err(problem) => (None, Some(problem)),
+    };
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(move || writer.clone()))
+        .with(layer)
+        .init();
+    if let Some(problem) = problem {
+        tracing::warn!(problem, "Grafana export is off; the service runs without it");
+    }
     if let Some(path) = log_path { tracing::info!(path, "file logging enabled"); }
     Ok(())
 }

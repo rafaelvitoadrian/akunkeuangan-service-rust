@@ -35,6 +35,7 @@ Lalu buka `.env` dan isi sendiri:
 | `POSTGRES_BOOTSTRAP_USER` | Administrator pertama, ditulis `email\|password`; password minimal 12 karakter. Kosongkan jika memindahkan data |
 | `LOGIN_CLIENT_IP_HEADER` | `X-Forwarded-For` bila memakai contoh Caddy di bawah |
 | `CORS_ALLOWED_ORIGINS` | Hanya untuk situs yang memanggil API langsung dari browser |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | Pemantauan di Grafana, lihat [GRAFANA.md](GRAFANA.md). Kosong = mati |
 
 Jika nilai memuat tanda `$`, tulis `$$`. Jangan memasukkan `.env` ke Git atau chat.
 

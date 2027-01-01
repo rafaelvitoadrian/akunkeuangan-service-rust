@@ -62,6 +62,16 @@ thiserror = "2"
 anyhow = "1"
 percent-encoding = "2"
 
+# Optional export of metrics and logs to Grafana (OTLP over HTTP), see docs/GRAFANA.md.
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "logs"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "logs"] }
+opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest-blocking"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "metrics", "logs"] }
+opentelemetry-appender-tracing = { version = "0.33", default-features = false, features = ["experimental_span_attributes"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+async-trait = "0.1"
+
 [features]
 default = ["postgres"]
 oracle = ["dep:oracle"]

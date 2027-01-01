@@ -253,6 +253,7 @@ impl PostgresRepo {
                     format!("incompatible PostgreSQL table {table}; check migrations")
                 })?;
         }
+        crate::util::telemetry::observe_pool(&pool);
         Ok(Self { pool })
     }
 

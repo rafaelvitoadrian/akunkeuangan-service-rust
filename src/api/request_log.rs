@@ -14,15 +14,21 @@ pub struct RequestId(pub String);
 pub async fn log_request(mut req: Request, next: Next) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
     req.extensions_mut().insert(RequestId(request_id.clone()));
+    let method = req.method().clone();
+    // The route pattern, never the address itself: that can contain record IDs.
+    let route = req.extensions().get::<axum::extract::MatchedPath>()
+        .map_or_else(|| "unmatched".to_string(), |path| path.as_str().to_string());
     let span = tracing::info_span!("http", request_id = %request_id,
-        method = %req.method(), path = req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()).unwrap_or("unmatched"),
+        method = %method, path = %route,
         actor_id = tracing::field::Empty, target_id = tracing::field::Empty);
     async move {
         let started = std::time::Instant::now();
         tracing::info!( "request started");
         let mut response = next.run(req).await;
         let status = response.status().as_u16();
-        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let elapsed = started.elapsed();
+        crate::util::telemetry::record_request(&method, route, status, elapsed);
+        let elapsed_ms = elapsed.as_millis() as u64;
         if status >= 500 {
             tracing::error!(status, elapsed_ms, "request completed");
         } else if status >= 400 {

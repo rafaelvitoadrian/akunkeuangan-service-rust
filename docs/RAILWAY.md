@@ -30,6 +30,7 @@ Deployment berjalan bergantian agar run lama tidak menimpa run baru.
 | `RUST_LOG` | `info` |
 | `JWT_SIGNING_KEY` | minimal 64 karakter acak; lihat "Sesi login dan replica" |
 | `CORS_ALLOWED_ORIGINS` | opsional: origin frontend, dipisahkan koma tanpa trailing slash |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | opsional: pemantauan di Grafana, lihat [GRAFANA.md](GRAFANA.md) |
 
 Gunakan URL private jika PostgreSQL berada di project dan environment yang sama.
 Untuk API dan PostgreSQL di project terpisah, simpan `DATABASE_PUBLIC_URL`

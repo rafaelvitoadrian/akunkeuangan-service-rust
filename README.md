@@ -21,8 +21,9 @@ master/revision lifecycle behavior; request logs and readiness health checks.
 Large transaction lists batch related records and support negotiated gzip
 without changing JSON fields. Lists also accept optional filters, sorting and
 pagination: [docs/LIST-QUERY.md](docs/LIST-QUERY.md). Data changes and logins
-are recorded in a searchable audit trail: [docs/AUDIT.md](docs/AUDIT.md). JMS and
-settlement are deferred.
+are recorded in a searchable audit trail: [docs/AUDIT.md](docs/AUDIT.md). Metrics
+and warnings can optionally go to Grafana: [docs/GRAFANA.md](docs/GRAFANA.md). JMS
+and settlement are deferred.
 
 ## Run with Docker Compose
 
