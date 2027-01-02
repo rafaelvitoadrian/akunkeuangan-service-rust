@@ -34,7 +34,7 @@ done
 docker run -d --name "$api" --network "$network" \
     -e "DATABASE_URL=postgres://smoke:isolated_smoke_password@$db:5432/smoke" \
     -e 'POSTGRES_BOOTSTRAP_USER=smoke@example.test|isolated_app_password' \
-    -e PORT=8080 -e SERVER_PORT=9091 \
+    -e PORT=8080 -e SERVER_PORT=9091 -e DAILY_SCHEDULE_ENABLED=true \
     -e CORS_ALLOWED_ORIGINS=https://frontend.example.test "$image" >/dev/null
 attempt=0
 until docker exec "$api" curl --fail --silent --max-time 4 \
@@ -60,6 +60,11 @@ token=$(docker exec "$api" curl --fail --silent --max-time 10 -X POST \
     --data 'email=smoke%40example.test&password=isolated_app_password' \
     http://localhost:8080/api/v1/user/loginv2 | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 test -n "$token"
+expect_status 200 http://localhost:8080/health/dailyschedule
+expect_status 401 http://localhost:8080/dailyschedule/ping
+expect_status 200 -H "Authorization: Bearer $token" http://localhost:8080/dailyschedule/ping
+docker exec "$api" curl --fail --silent -H "Authorization: Bearer $token" \
+    http://localhost:8080/dailyschedule/business-services | grep -q '"displayName":"iFinTrack"'
 expect_status 200 -H "Authorization: Bearer $token" -H "roles: Administration" \
     -F "file=@/etc/hostname;filename=sample.txt" http://localhost:8080/fileupload
 expect_status 200 -H "Authorization: Bearer $token" http://localhost:8080/admin

@@ -21,6 +21,7 @@ path = "src/main.rs"
 # JMS (XEMP/Kryo/ObjectMessage) remains deferred.
 
 [dependencies]
+dailyschedule = { git = "https://github.com/rafaelvitoadrian/dailyschedule-ifintrack.git", rev = "c5f5c744bf44dbc35dba887bbc80563219964a83", optional = true }
 argon2 = { version = "0.5.3", optional = true }
 # HTTP framework — routing & error semantics harus meniru Spring MVC
 axum = { version = "0.7", features = ["multipart"] }
@@ -76,7 +77,7 @@ async-trait = "0.1"
 [features]
 default = ["postgres"]
 oracle = ["dep:oracle"]
-postgres = ["dep:sqlx", "dep:argon2"]
+postgres = ["dep:sqlx", "dep:argon2", "dep:dailyschedule"]
 
 [dev-dependencies]
 # Integration test memanggil router langsung (tanpa network) — oneshot

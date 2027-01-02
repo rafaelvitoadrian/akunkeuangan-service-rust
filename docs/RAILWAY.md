@@ -175,3 +175,16 @@ legacy yang mengandung field kredensial. File lokal pada container bersifat
 sementara; bila memakai upload file, konfigurasi Railway Volume dan
 `FILETRANSFER_TARGET_DIRECTORY` dengan direktori yang dapat ditulis UID
 `65532`. Database tetap berada di service PostgreSQL.
+
+## Daily Schedule
+
+Aktifkan `DAILY_SCHEDULE_ENABLED=true` pada backend PostgreSQL untuk melayani
+`/dailyschedule/*` pada port API yang sama. Versi Rust dipatok pada commit
+di Cargo.toml. Koneksi menggunakan pengaturan PostgreSQL yang sama dengan akun.
+Jika `POSTGRES_AUTO_MIGRATE=true`, API menjalankan migrasi skema
+`dailyschedule` setelah migrasi akun. Saat instalasi kosong, dua jadwal manual
+tersedia untuk membuat dan memublikasikan jadwal. Endpoint
+`/health/dailyschedule` menguji database dan worker. Endpoint internal untuk
+mengirim pesan settlement tidak terpasang. Cek menu memakai sesi iFinTrack
+berizin DailySchedule. Untuk menonaktifkan modul, hapus variabel pengaktifan
+dan deploy ulang. Data jadwal tetap tersimpan.

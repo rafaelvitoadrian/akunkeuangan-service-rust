@@ -100,6 +100,12 @@ impl PostgresRepo {
     }
 
     async fn open_from_env() -> Result<Self> {
+        let (options, migrate) = Self::database_settings()?;
+        Self::connect_with_options(options, migrate).await
+    }
+
+    /// One source of truth for TLS settings, credentials and migration policy.
+    pub fn database_settings() -> Result<(PgConnectOptions, bool)> {
         let native_url = std::env::var("DATABASE_URL")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -133,7 +139,7 @@ impl PostgresRepo {
             _ => return Err(anyhow!("POSTGRES_AUTO_MIGRATE must be true or false")),
         };
         check_tls(&options, std::env::var("DATABASE_REQUIRE_TLS").ok().as_deref())?;
-        Self::connect_with_options(options, migrate).await
+        Ok((options.disable_statement_logging(), migrate))
     }
 
     async fn bootstrap_from_env(&self) -> Result<()> {

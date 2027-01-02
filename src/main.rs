@@ -71,6 +71,17 @@ async fn run() -> Result<()> {
     });
 
     let app = router(state);
+    #[cfg(feature = "postgres")]
+    let app = if std::env::var("DAILY_SCHEDULE_ENABLED").as_deref() == Ok("true") {
+        if backend() != "postgres" {
+            bail!("Daily Schedule requires the PostgreSQL backend");
+        }
+        let (options, migrate) = db::postgres_impl::PostgresRepo::database_settings()?;
+        let schedule = dailyschedule::embedded(options, port, migrate).await?;
+        tracing::info!("Daily Schedule initialized with iFinTrack session authentication");
+        app.route_service("/dailyschedule/*path", schedule.clone())
+            .route_service("/health/dailyschedule", schedule)
+    } else { app };
     let app = if let Some(cors) = akunkeuangan_service::config::cors::from_env()? {
         tracing::info!("frontend CORS origin allowlist enabled");
         app.layer(cors)
