@@ -508,7 +508,7 @@ dependencies = [
 [[package]]
 name = "dailyschedule"
 version = "0.1.1"
-source = "git+https://github.com/rafaelvitoadrian/dailyschedule-ifintrack.git?rev=c5f5c744bf44dbc35dba887bbc80563219964a83#c5f5c744bf44dbc35dba887bbc80563219964a83"
+source = "git+https://github.com/rafaelvitoadrian/dailyschedule-ifintrack.git?rev=3be8840f324424949a544f1d7c9904ea68580669#3be8840f324424949a544f1d7c9904ea68580669"
 dependencies = [
  "anyhow",
  "axum 0.8.9",

@@ -60,6 +60,10 @@ token=$(docker exec "$api" curl --fail --silent --max-time 10 -X POST \
     --data 'email=smoke%40example.test&password=isolated_app_password' \
     http://localhost:8080/api/v1/user/loginv2 | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 test -n "$token"
+catalog=$(docker exec "$api" curl --fail --silent -H "Authorization: Bearer $token" \
+    http://localhost:8080/dailyschedule/daily-schedule-event-actions)
+test "$(printf '%s' "$catalog" | grep -o '"external":true' | wc -l)" -eq 42
+test "$(printf '%s' "$catalog" | grep -o '"beanName":"StartOfDay"' | wc -l)" -eq 1
 expect_status 200 http://localhost:8080/health/dailyschedule
 expect_status 401 http://localhost:8080/dailyschedule/ping
 expect_status 200 -H "Authorization: Bearer $token" http://localhost:8080/dailyschedule/ping
